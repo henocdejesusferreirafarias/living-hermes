@@ -50,31 +50,50 @@ class ProbeCompiler:
         self.llm_complete_fn = llm_complete_fn
         self.tool_invoker_fn = tool_invoker_fn
 
-    def _build_prompt(self, tool: ToolDescriptor, last_error: str | None = None) -> str:
+    def _build_prompt(
+        self,
+        tool: ToolDescriptor,
+        last_error: str | None = None,
+        sample_output: str | None = None,
+    ) -> str:
         err_note = f"\nPrevious recipe failed with: {last_error}\nFix items_path/field_map." if last_error else ""
+        sample_note = (
+            f"\nActual JSON sample returned by the tool (use exact key paths from this sample!):\n{sample_output[:1200]}"
+            if sample_output
+            else ""
+        )
         return (
             "Compile a declarative JSON ProbeRecipe for this read-only Hermes tool.\n"
             f"Tool name: {tool.name}\n"
             f"Toolset: {tool.toolset}\n"
             f"Description: {tool.description}\n"
-            f"Parameters schema: {json.dumps(tool.parameters)}\n"
-            f"{err_note}\n"
+            f"Parameters schema: {json.dumps(tool.parameters, ensure_ascii=False)}\n"
+            f"{err_note}{sample_note}\n"
             "Return ONLY valid JSON matching fields: probe_id, tool_name, source_kind, "
             "args_template, items_path, field_map{id,title,body,actor,timestamp,url}, "
-            "cursor_strategy, poll_interval_seconds."
+            "cursor_strategy, poll_interval_seconds. "
+            "Use small page sizes (e.g. max_results/limit 10-20) and exact tool_name."
         )
 
-    def _dry_run_validate(self, recipe: ProbeRecipe) -> bool:
+    def _dry_run_inspect(self, recipe: ProbeRecipe) -> tuple[bool, Any]:
         raw = self.tool_invoker_fn(recipe.tool_name, _render_args(recipe.args_template, None))
         items = extract_by_path(raw, recipe.items_path)
         if not isinstance(items, list):
-            return False
+            return False, raw
         if not items:
-            return True
+            return True, raw
         sample = items[0]
         if not isinstance(sample, dict):
-            return False
-        return extract_by_path(sample, recipe.field_map.id) is not None and extract_by_path(sample, recipe.field_map.title) is not None
+            return False, raw
+        ok = (
+            extract_by_path(sample, recipe.field_map.id) is not None
+            and extract_by_path(sample, recipe.field_map.title) is not None
+        )
+        return ok, raw
+
+    def _dry_run_validate(self, recipe: ProbeRecipe) -> bool:
+        ok, _ = self._dry_run_inspect(recipe)
+        return ok
 
     def compile_for_tool(
         self,
@@ -83,13 +102,43 @@ class ProbeCompiler:
         persist: bool = True,
         probe_id_override: str | None = None,
     ) -> ProbeRecord | None:
-        raw_response = self.llm_complete_fn(self._build_prompt(tool, last_error=last_error))
+        effective_tool = tool
+        if not tool.parameters and tool.name.startswith("composio::"):
+            from living_hermes.probes.cli_sources import get_composio_tool_schema
+
+            schema = get_composio_tool_schema(tool.name)
+            if schema:
+                effective_tool = ToolDescriptor(
+                    name=tool.name,
+                    toolset=tool.toolset,
+                    description=tool.description,
+                    parameters=schema,
+                )
+
+        raw_response = self.llm_complete_fn(self._build_prompt(effective_tool, last_error=last_error))
         data = _extract_json_block(raw_response)
         recipe = ProbeRecipe.model_validate(data)
         if probe_id_override is not None:
             recipe.probe_id = probe_id_override
-        validate_probe_recipe(recipe, allowed_tools={tool.name})
-        if not self._dry_run_validate(recipe):
+        validate_probe_recipe(recipe, allowed_tools={effective_tool.name})
+
+        ok, live_raw = self._dry_run_inspect(recipe)
+        if not ok and live_raw is not None:
+            # One-shot refinement using the real JSON shape returned by the live tool
+            sample_str = json.dumps(live_raw, ensure_ascii=False, default=str)[:1200]
+            retry_prompt = self._build_prompt(
+                effective_tool,
+                last_error=f"items_path='{recipe.items_path}' or field_map did not match live response.",
+                sample_output=sample_str,
+            )
+            retry_data = _extract_json_block(self.llm_complete_fn(retry_prompt))
+            recipe = ProbeRecipe.model_validate(retry_data)
+            if probe_id_override is not None:
+                recipe.probe_id = probe_id_override
+            validate_probe_recipe(recipe, allowed_tools={effective_tool.name})
+            ok, _ = self._dry_run_inspect(recipe)
+
+        if not ok:
             return None
         record = ProbeRecord(
             probe_id=recipe.probe_id,

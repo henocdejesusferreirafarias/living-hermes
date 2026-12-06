@@ -7,6 +7,7 @@ from typing import Any, Callable
 import uuid
 from zoneinfo import ZoneInfo
 
+from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.config import LivingHermesConfig
 from living_hermes.decision.context_packer import ContextPacker
@@ -48,6 +49,8 @@ class LivingScheduler:
         executor: ActionExecutor,
         router: OmnichannelRouter,
         feedback: FeedbackInterpreter,
+        selector: StreamToolSelector | None = None,
+        max_compiles_per_tick: int = 12,
     ) -> None:
         self.config = config
         self.db = db
@@ -65,6 +68,8 @@ class LivingScheduler:
         self.executor = executor
         self.router = router
         self.feedback = feedback
+        self.selector = selector
+        self.max_compiles_per_tick = max_compiles_per_tick
         self.owner_id = f"living-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self._stop_event = threading.Event()
         self._bg_lock = threading.Lock()
@@ -265,6 +270,7 @@ class LivingScheduler:
         tools: list[ToolDescriptor],
         now: datetime | None = None,
         owner: str | None = None,
+        force_rescan: bool = False,
     ) -> dict[str, Any]:
         self.config.apply_runtime_settings(self.repo.list_runtime_settings())
         if self.config.paused:
@@ -279,9 +285,15 @@ class LivingScheduler:
             return {"skipped": "lease_held"}
 
         try:
-            diff = self.watcher.scan(tools)
+            diff = self.watcher.scan(tools, force=force_rescan)
+            candidates = diff.added_read_candidates
+            if self.selector is not None and candidates:
+                candidates = self.selector.select(
+                    candidates,
+                    whitelisted=set(self.config.whitelisted_probe_tools),
+                )
             compiled: list[str] = []
-            for candidate in diff.added_read_candidates:
+            for candidate in candidates[: self.max_compiles_per_tick]:
                 try:
                     rec = self.compiler.compile_for_tool(candidate)
                     if rec is not None:

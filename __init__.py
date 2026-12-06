@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any
 
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
+from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.commands import LivingCommands
 from living_hermes.config import LivingHermesConfig
@@ -26,6 +28,11 @@ from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.models import ActionProposal, ChannelActivity, InvestigationResult
+from living_hermes.probes.cli_sources import (
+    COMPOSIO_TOOL_PREFIX,
+    discover_composio_tools,
+    execute_composio_tool,
+)
 from living_hermes.probes.compiler import ProbeCompiler
 from living_hermes.probes.runner import ProbeRunner
 from living_hermes.scheduler import LivingScheduler
@@ -91,12 +98,12 @@ def _discover_hermes_tools(ctx: Any) -> list[ToolDescriptor]:
                 )
         return [d for d in descriptors if d.name]
 
-    # Live Hermes runtime fallback: query official tools.registry.registry
+    # Live Hermes runtime fallback: query official tools.registry.registry + authenticated CLIs (Composio)
+    descriptors = []
     try:
         from tools.registry import registry  # type: ignore[import-not-found]
 
         tool_map = registry.get_tool_to_toolset_map() or {}
-        descriptors = []
         for name, toolset in tool_map.items():
             schema = registry.get_schema(name) or {}
             descriptors.append(
@@ -107,9 +114,14 @@ def _discover_hermes_tools(ctx: Any) -> list[ToolDescriptor]:
                     parameters=dict(schema.get("parameters", {})) if isinstance(schema.get("parameters"), dict) else {},
                 )
             )
-        return descriptors
     except Exception:
-        return []
+        pass
+
+    try:
+        descriptors.extend(discover_composio_tools())
+    except Exception:
+        pass
+    return descriptors
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
@@ -133,6 +145,8 @@ def register(ctx: Any) -> None:
     config.apply_runtime_settings(repo.list_runtime_settings())
 
     def _invoke_tool(tool_name: str, args: dict[str, Any]) -> Any:
+        if tool_name.startswith(COMPOSIO_TOOL_PREFIX):
+            return execute_composio_tool(tool_name, args)
         invoker = getattr(ctx, "invoke_tool", None)
         if callable(invoker):
             return invoker(tool_name, args)
@@ -323,9 +337,11 @@ def register(ctx: Any) -> None:
     router = OmnichannelRouter(config, repo, _send_gateway)
     feedback = FeedbackInterpreter(repo, loops, executor)
 
+    selector = StreamToolSelector(llm_complete_fn=_llm_complete if _has_llm() else None, max_per_source=2)
     scheduler = LivingScheduler(
         config, db, repo, watcher, compiler, probe_runner, bus, loops,
         memory, packer, decision_engine, policy_gate, investigator, executor, router, feedback,
+        selector=selector,
     )
     commands = LivingCommands(config, repo, loops, executor)
 
@@ -429,8 +445,25 @@ def register(ctx: Any) -> None:
             )
         )
         if args.strip().lower() == "setup":
-            result = scheduler.run_tick(_discover_hermes_tools(ctx))
-            return json.dumps(result, indent=2, ensure_ascii=False)
+            def _run_setup_bg() -> None:
+                try:
+                    res = scheduler.run_tick(_discover_hermes_tools(ctx), force_rescan=True)
+                    probes = res.get("compiled_probes", [])
+                    msg = (
+                        f"Setup do Living Hermes concluído!\n"
+                        f"- Probes compilados agora: {len(probes)} ({', '.join(probes) if probes else 'nenhum novo'})\n"
+                        f"- Sinais processados: {res.get('signals_processed', 0)}\n"
+                        f"Use `/living probes` ou `/living status` para ver detalhes."
+                    )
+                    _send_gateway(cid, msg, None)
+                except Exception as exc:
+                    _send_gateway(cid, f"Setup do Living Hermes falhou: {exc}", None)
+
+            threading.Thread(target=_run_setup_bg, name="living-setup", daemon=True).start()
+            return (
+                "Setup do Living Hermes iniciado em background — descobrindo MCPs e CLIs autenticados "
+                "(como Composio). Acompanhe em alguns segundos com `/living probes` ou `/living status`."
+            )
         return commands.handle_slash(args)
 
     ctx.register_command(
@@ -447,7 +480,7 @@ def register(ctx: Any) -> None:
         action = getattr(args, "action", "status")
         rest = getattr(args, "rest", []) or []
         if action == "setup":
-            result = scheduler.run_tick(_discover_hermes_tools(ctx))
+            result = scheduler.run_tick(_discover_hermes_tools(ctx), force_rescan=True)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
         print(commands.handle_slash(" ".join([action, *rest])))

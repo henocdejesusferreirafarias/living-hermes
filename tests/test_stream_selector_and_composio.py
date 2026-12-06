@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+import pytest
+
+from living_hermes.capability_watcher.selector import StreamToolSelector
+from living_hermes.capability_watcher.watcher import ToolDescriptor
+from living_hermes.probes.cli_sources import (
+    discover_composio_tools,
+    execute_composio_tool,
+    is_composio_tool_readonly,
+    parse_composio_tool_name,
+)
+from living_hermes.probes.compiler import ProbeCompiler
+from living_hermes.storage.repositories import StorageRepository
+
+
+def test_stream_selector_prefilters_noise_and_uses_llm_per_source():
+    llm_calls = 0
+
+    def fake_llm(prompt: str) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return json.dumps({"selected": ["mcp__WhatsApp__MessageList"]})
+
+    tools = [
+        ToolDescriptor(name="kanban_list_cards", toolset="kanban", description="List kanban cards"),
+        ToolDescriptor(name="rea_disassemble_get", toolset="mcp-rea", description="Get binary disassembly"),
+        ToolDescriptor(name="mcp__WhatsApp__ContactFindOne", toolset="mcp-WhatsApp", description="Find one contact"),
+        ToolDescriptor(name="mcp__WhatsApp__LabelFindAll", toolset="mcp-WhatsApp", description="List labels"),
+        ToolDescriptor(name="mcp__WhatsApp__MessageList", toolset="mcp-WhatsApp", description="List recent messages"),
+        ToolDescriptor(name="mcp__WhatsApp__GroupFindAll", toolset="mcp-WhatsApp", description="List groups"),
+    ]
+
+    selector = StreamToolSelector(llm_complete_fn=fake_llm, max_per_source=2)
+    picked = selector.select(tools)
+
+    assert llm_calls == 1
+    assert [t.name for t in picked] == ["mcp__WhatsApp__MessageList"]
+
+
+def test_stream_selector_fallback_ranks_feeds_deterministically():
+    tools = [
+        ToolDescriptor(name="composio::gmail::ca_1::GMAIL_FETCH_EMAILS", toolset="composio:gmail:user@x.com", description="Fetch recent inbox emails"),
+        ToolDescriptor(name="composio::gmail::ca_1::GMAIL_GET_PROFILE", toolset="composio:gmail:user@x.com", description="Get user profile"),
+        ToolDescriptor(name="composio::gmail::ca_1::GMAIL_LIST_LABELS", toolset="composio:gmail:user@x.com", description="List gmail labels"),
+    ]
+    selector = StreamToolSelector(llm_complete_fn=None, max_per_source=1)
+    picked = selector.select(tools)
+    assert [t.name for t in picked] == ["composio::gmail::ca_1::GMAIL_FETCH_EMAILS"]
+
+
+def test_composio_discovery_multi_account_active_only_and_readonly_filter():
+    def fake_runner(argv: list[str], timeout: float = 20.0):
+        if argv[1:] == ["connections", "list"]:
+            return {
+                "apify": [{"id": "ca_apify", "status": "ACTIVE"}],
+                "gmail": [
+                    {"id": "ca_1", "status": "ACTIVE", "alias": "a@gmail.com"},
+                    {"id": "ca_2", "status": "EXPIRED", "alias": "old@gmail.com"},
+                    {"id": "ca_3", "status": "ACTIVE", "alias": "b@gmail.com"},
+                ],
+            }
+        if argv[1:] == ["tools", "list", "gmail"]:
+            return [
+                {"slug": "GMAIL_FETCH_EMAILS", "description": "Fetch emails", "tags": ["readOnlyHint"]},
+                {"slug": "GMAIL_BATCH_DELETE_MESSAGES", "description": "Delete emails", "tags": ["destructiveHint"]},
+                {"slug": "GMAIL_CREATE_EMAIL_DRAFT", "description": "Create draft", "tags": ["updateHint"]},
+            ]
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    tools = discover_composio_tools(runner_fn=fake_runner, composio_bin="/usr/bin/composio")
+    names = {t.name for t in tools}
+    assert names == {
+        "composio::gmail::ca_1::GMAIL_FETCH_EMAILS",
+        "composio::gmail::ca_3::GMAIL_FETCH_EMAILS",
+    }
+    assert all(t.toolset.startswith("composio:gmail:") for t in tools)
+
+
+def test_execute_composio_tool_enforces_readonly_and_uses_safe_argv():
+    seen_argv: list[list[str]] = []
+
+    def fake_runner(argv: list[str], timeout: float = 30.0):
+        seen_argv.append(argv)
+        return {"data": {"messages": [{"id": "1", "subject": "Hello"}]}}
+
+    assert parse_composio_tool_name("composio::gmail::ca_1::GMAIL_FETCH_EMAILS") == ("gmail", "ca_1", "GMAIL_FETCH_EMAILS")
+    assert is_composio_tool_readonly("GMAIL_SEND_EMAIL") is False
+
+    res = execute_composio_tool(
+        "composio::gmail::ca_1::GMAIL_FETCH_EMAILS",
+        {"max_results": 10},
+        runner_fn=fake_runner,
+        composio_bin="/bin/composio",
+    )
+    assert res["data"]["messages"][0]["id"] == "1"
+    assert seen_argv[0][:5] == ["/bin/composio", "execute", "GMAIL_FETCH_EMAILS", "--account", "ca_1"]
+
+    with pytest.raises(PermissionError):
+        execute_composio_tool(
+            "composio::gmail::ca_1::GMAIL_SEND_EMAIL",
+            {},
+            runner_fn=fake_runner,
+            composio_bin="/bin/composio",
+        )
+
+
+def test_probe_compiler_refines_from_live_json_sample_on_first_mismatch(repo: StorageRepository):
+    calls = 0
+
+    def fake_llm(prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # First guess has wrong items_path
+            return json.dumps({
+                "probe_id": "probe-gmail-1",
+                "tool_name": "composio::gmail::ca_1::GMAIL_FETCH_EMAILS",
+                "source_kind": "email",
+                "args_template": {"max_results": 5},
+                "items_path": "messages",
+                "field_map": {"id": "id", "title": "subject"},
+                "cursor_strategy": "timestamp",
+                "poll_interval_seconds": 300,
+            })
+        assert "Actual JSON sample returned by the tool" in prompt
+        assert "messageId" in prompt
+        return json.dumps({
+            "probe_id": "probe-gmail-1",
+            "tool_name": "composio::gmail::ca_1::GMAIL_FETCH_EMAILS",
+            "source_kind": "email",
+            "args_template": {"max_results": 5},
+            "items_path": "data.messages",
+            "field_map": {"id": "messageId", "title": "subject", "body": "messageText"},
+            "cursor_strategy": "timestamp",
+            "poll_interval_seconds": 300,
+        })
+
+    def fake_tool(name: str, args: dict):
+        return {
+            "data": {
+                "messages": [
+                    {"messageId": "m-99", "subject": "Aviso Hostinger", "messageText": "Renovação 02/01"}
+                ]
+            }
+        }
+
+    tool = ToolDescriptor(
+        name="composio::gmail::ca_1::GMAIL_FETCH_EMAILS",
+        toolset="composio:gmail:a@gmail.com",
+        description="Fetch emails",
+        parameters={"type": "object"},
+    )
+    compiler = ProbeCompiler(repo=repo, llm_complete_fn=fake_llm, tool_invoker_fn=fake_tool)
+    rec = compiler.compile_for_tool(tool)
+    assert rec is not None
+    assert calls == 2
+    assert rec.recipe.items_path == "data.messages"
+    assert rec.recipe.field_map.id == "messageId"

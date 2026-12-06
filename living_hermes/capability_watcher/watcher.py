@@ -79,18 +79,18 @@ class CapabilityWatcher:
             return False
         return bool(desc_tokens & READ_VERBS)
 
-    def scan(self, tools: list[ToolDescriptor]) -> CapabilityDiff:
+    def scan(self, tools: list[ToolDescriptor], force: bool = False) -> CapabilityDiff:
         fingerprint, current_map = self.compute_fingerprint(tools)
         previous = self.repo.get_latest_capability_snapshot()
         tool_by_name = {t.name: t for t in tools}
 
-        if previous is not None and previous["fingerprint_sha256"] == fingerprint:
+        if not force and previous is not None and previous["fingerprint_sha256"] == fingerprint:
             return CapabilityDiff(changed=False, fingerprint=fingerprint)
 
-        prev_names = set(previous["tools"].keys()) if previous else set()
+        prev_names = set(previous["tools"].keys()) if (previous and not force) else set()
         curr_names = set(current_map.keys())
         added_names = sorted(curr_names - prev_names)
-        removed_names = sorted(prev_names - curr_names)
+        removed_names = sorted((set(previous["tools"].keys()) if previous else set()) - curr_names)
 
         # Pause probes whose tools vanished; resume probes whose tools returned
         paused_probes: list[str] = []
