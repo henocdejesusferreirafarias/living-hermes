@@ -75,7 +75,11 @@ class LivingScheduler:
         self._bg_lock = threading.Lock()
         self._bg_thread: threading.Thread | None = None
 
-    def start_background(self, tools_provider_fn: Callable[[], list[ToolDescriptor]]) -> bool:
+    def start_background(
+        self,
+        tools_provider_fn: Callable[[], list[ToolDescriptor]],
+        initial_delay_seconds: float = 0.0,
+    ) -> bool:
         """Start an idempotent background daemon loop ticking every tick_interval_seconds."""
         with self._bg_lock:
             if self._bg_thread is not None and self._bg_thread.is_alive():
@@ -83,6 +87,9 @@ class LivingScheduler:
             self._stop_event.clear()
 
             def _worker() -> None:
+                if initial_delay_seconds > 0:
+                    if self._stop_event.wait(timeout=initial_delay_seconds):
+                        return
                 while not self._stop_event.is_set():
                     try:
                         self.run_tick(tools_provider_fn(), owner=self.owner_id)

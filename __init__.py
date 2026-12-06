@@ -434,7 +434,28 @@ def register(ctx: Any) -> None:
         return cid, platform
 
     # 2. Register official Hermes hooks (must match plugin.yaml provides_hooks)
+    def _is_gateway_process() -> bool:
+        mgr = getattr(ctx, "_manager", None)
+        if (
+            getattr(ctx, "start_background", False)
+            or getattr(ctx, "is_gateway", False)
+            or getattr(mgr, "has_gateway_message_injector", False)
+        ):
+            return True
+        argv_lower = [str(a).lower() for a in sys.argv]
+        if any(skip in argv_lower for skip in ("validate", "doctor", "pytest")):
+            return False
+        return "gateway" in argv_lower
+
+    def _ensure_background_started(initial_delay_seconds: float = 0.0) -> None:
+        if _is_gateway_process():
+            scheduler.start_background(
+                lambda: _discover_hermes_tools(ctx),
+                initial_delay_seconds=initial_delay_seconds,
+            )
+
     def on_session_start(**kwargs: Any) -> None:
+        _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
         scheduler.repo.touch_channel(
             ChannelActivity(
@@ -453,6 +474,7 @@ def register(ctx: Any) -> None:
         return None
 
     def post_llm_call(**kwargs: Any) -> None:
+        _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
         scheduler.repo.touch_channel(
             ChannelActivity(
@@ -544,14 +566,8 @@ def register(ctx: Any) -> None:
     )
 
     # 4. Lazily start background scheduler in gateway/daemon mode
-    mgr = getattr(ctx, "_manager", None)
-    is_live_gateway = bool(
-        getattr(ctx, "start_background", False)
-        or getattr(ctx, "is_gateway", False)
-        or getattr(mgr, "has_gateway_message_injector", False)
-    )
-    if is_live_gateway:
-        scheduler.start_background(lambda: _discover_hermes_tools(ctx))
+    explicit_start = bool(getattr(ctx, "start_background", False) or getattr(ctx, "is_gateway", False))
+    _ensure_background_started(initial_delay_seconds=0.0 if explicit_start else 20.0)
 
     def _shutdown() -> None:
         try:
