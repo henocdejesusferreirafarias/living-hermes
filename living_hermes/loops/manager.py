@@ -43,6 +43,25 @@ class OpenLoopManager:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [loop for _, loop in scored[:k]]
 
+    def _find_merge_candidate(self, signal: Signal) -> OpenLoop | None:
+        sig_ents = {e.lower() for e in signal.entities}
+        sig_toks = _tokens(signal.title)
+        best_score = 0
+        best_loop: OpenLoop | None = None
+
+        for loop in self.repo.list_loops(status="open"):
+            cand_ents = {e.lower() for e in loop.entities}
+            cand_toks = _tokens(loop.topic)
+            entity_matches = len(sig_ents & cand_ents) if sig_ents else 0
+            title_matches = len(sig_toks & cand_toks)
+            if entity_matches == 0 and title_matches < 2:
+                continue
+            score = entity_matches * 3 + title_matches
+            if score > best_score:
+                best_score = score
+                best_loop = loop
+        return best_loop
+
     def create_or_update_from_signal(
         self,
         signal: Signal,
@@ -52,25 +71,21 @@ class OpenLoopManager:
         now: datetime | None = None,
     ) -> OpenLoop:
         current = now or datetime.now(timezone.utc)
-        existing_top = self.match_top_k(signal, k=1, now=current)
-        if existing_top:
-            candidate = existing_top[0]
-            sig_ents = {e.lower() for e in signal.entities}
-            cand_ents = {e.lower() for e in candidate.entities}
-            sig_toks = _tokens(signal.title)
-            cand_toks = _tokens(candidate.topic)
-            if (sig_ents and sig_ents & cand_ents) or (len(sig_toks & cand_toks) >= 2):
-                merged_entities = list(dict.fromkeys([*candidate.entities, *signal.entities]))[:12]
-                candidate.entities = merged_entities
-                if signal.body:
-                    candidate.summary = f"{candidate.summary} | {signal.body[:180]}".strip(" |")[:500]
-                if due_at is not None:
-                    candidate.due_at = due_at
-                if next_check_at is not None:
-                    candidate.next_check_at = next_check_at
-                candidate.updated_at = current
-                self.repo.upsert_loop(candidate)
-                return candidate
+        candidate = self._find_merge_candidate(signal)
+        if candidate is not None:
+            merged_entities = list(dict.fromkeys([*candidate.entities, *signal.entities]))[:12]
+            candidate.entities = merged_entities
+            snippet = signal.body.strip()[:180]
+            if snippet:
+                combined = f"{candidate.summary} | {snippet}".strip(" |")
+                candidate.summary = combined[-500:].lstrip(" |") if len(combined) > 500 else combined
+            if due_at is not None:
+                candidate.due_at = due_at
+            if next_check_at is not None:
+                candidate.next_check_at = next_check_at
+            candidate.updated_at = current
+            self.repo.upsert_loop(candidate)
+            return candidate
 
         loop_hash = hashlib.sha256(f"{signal.source}:{signal.title}:{current.isoformat()}".encode("utf-8")).hexdigest()[:10]
         kind = decision.loop_kind if decision.loop_kind != "none" else "follow_up"
