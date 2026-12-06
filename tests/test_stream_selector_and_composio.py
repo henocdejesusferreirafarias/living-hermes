@@ -138,17 +138,19 @@ def test_probe_recipe_normalizes_null_field_map_and_cursor_variants():
     assert rec.field_map.url == ""
 
 
-def test_multi_account_composio_probes_get_unique_probe_ids(repo: StorageRepository):
+def test_multi_account_composio_probes_reuse_sibling_recipe_with_zero_extra_llm(repo: StorageRepository):
+    llm_calls = 0
+
     def fake_llm(prompt: str) -> str:
-        # LLM suggests the same probe_id for both Gmail accounts
-        tool_name = "composio::gmail::ca_acc1::GMAIL_FETCH_EMAILS" if "ca_acc1" in prompt else "composio::gmail::ca_acc2::GMAIL_FETCH_EMAILS"
+        nonlocal llm_calls
+        llm_calls += 1
         return json.dumps({
             "probe_id": "gmail-fetch-emails",
-            "tool_name": tool_name,
+            "tool_name": "composio::gmail::ca_acc1::GMAIL_FETCH_EMAILS",
             "source_kind": "email",
             "args_template": {},
             "items_path": "messages",
-            "field_map": {"id": "id", "title": "subject"},
+            "field_map": {"id": "id", "title": "subject", "body": "text"},
             "cursor_strategy": "timestamp",
             "poll_interval_seconds": 300,
         })
@@ -158,7 +160,39 @@ def test_multi_account_composio_probes_get_unique_probe_ids(repo: StorageReposit
     r2 = compiler.compile_for_tool(ToolDescriptor(name="composio::gmail::ca_acc2::GMAIL_FETCH_EMAILS", toolset="composio:gmail:b", description="Fetch", parameters={"type": "object"}))
     assert r1 is not None and r2 is not None
     assert r1.probe_id != r2.probe_id
+    assert llm_calls == 1  # second account reused validated sibling recipe with 0 LLM calls!
     assert len(repo.list_probes()) == 2
+
+
+def test_probe_compiler_retries_once_on_schema_validation_error(repo: StorageRepository):
+    calls = 0
+
+    def flaky_llm(prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Missing required title in field_map -> triggers automatic retry
+            return json.dumps({
+                "probe_id": "p-retry",
+                "tool_name": "gmail_list_messages",
+                "source_kind": "email",
+                "items_path": "messages",
+                "field_map": {"id": "id", "title": ""},
+            })
+        assert "Invalid JSON/schema" in prompt
+        return json.dumps({
+            "probe_id": "p-retry",
+            "tool_name": "gmail_list_messages",
+            "source_kind": "email",
+            "items_path": "messages",
+            "field_map": {"id": "id", "title": "subject", "body": "snippet"},
+        })
+
+    compiler = ProbeCompiler(repo=repo, llm_complete_fn=flaky_llm, tool_invoker_fn=lambda n, a: {"messages": []})
+    rec = compiler.compile_for_tool(ToolDescriptor(name="gmail_list_messages", toolset="gmail", description="List", parameters={"type": "object"}))
+    assert rec is not None
+    assert calls == 2
+    assert rec.recipe.field_map.title == "subject"
 
 
 def test_probe_compiler_refines_from_live_json_sample_on_first_mismatch(repo: StorageRepository):

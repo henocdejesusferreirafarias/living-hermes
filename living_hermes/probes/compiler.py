@@ -104,6 +104,69 @@ class ProbeCompiler:
         ok, _ = self._dry_run_inspect(recipe)
         return ok
 
+    def _apply_probe_id(self, recipe: ProbeRecipe, tool_name: str, probe_id_override: str | None) -> None:
+        if probe_id_override is not None:
+            recipe.probe_id = probe_id_override
+        elif tool_name.startswith("composio::"):
+            parts = tool_name.split("::")
+            if len(parts) == 4:
+                acc_suffix = re.sub(r"[^a-zA-Z0-9]+", "", parts[2]).lower()[:10]
+                if acc_suffix and not recipe.probe_id.lower().endswith(acc_suffix):
+                    recipe.probe_id = f"{recipe.probe_id}-{acc_suffix}"
+
+    def _try_reuse_sibling_recipe(
+        self,
+        tool: ToolDescriptor,
+        probe_id_override: str | None,
+    ) -> ProbeRecipe | None:
+        """If another active Composio account already compiled this exact toolkit+slug, reuse & dry-run it (0 LLM)."""
+        if not tool.name.startswith("composio::"):
+            return None
+        parts = tool.name.split("::")
+        if len(parts) != 4:
+            return None
+        _, toolkit, _, slug = parts
+        for existing in self.repo.list_probes(status="active"):
+            eparts = existing.tool_name.split("::")
+            if len(eparts) == 4 and eparts[0] == "composio" and eparts[1] == toolkit and eparts[3] == slug:
+                base_id = existing.recipe.probe_id
+                # Strip previous account suffix if present before appending new account suffix
+                prev_suffix = re.sub(r"[^a-zA-Z0-9]+", "", eparts[2]).lower()[:10]
+                if prev_suffix and base_id.lower().endswith(f"-{prev_suffix}"):
+                    base_id = base_id[: -(len(prev_suffix) + 1)]
+                cloned = existing.recipe.model_copy(deep=True)
+                cloned.probe_id = base_id
+                cloned.tool_name = tool.name
+                self._apply_probe_id(cloned, tool.name, probe_id_override)
+                validate_probe_recipe(cloned, allowed_tools={tool.name})
+                ok, _ = self._dry_run_inspect(cloned)
+                if ok:
+                    return cloned
+        return None
+
+    def _parse_and_validate_llm_recipe(
+        self,
+        tool: ToolDescriptor,
+        prompt: str,
+        probe_id_override: str | None,
+    ) -> ProbeRecipe:
+        raw_response = self.llm_complete_fn(prompt)
+        try:
+            data = _extract_json_block(raw_response)
+            recipe = ProbeRecipe.model_validate(data)
+            self._apply_probe_id(recipe, tool.name, probe_id_override)
+            validate_probe_recipe(recipe, allowed_tools={tool.name})
+            return recipe
+        except Exception as first_err:
+            # One automatic retry passing the exact validation error back to the LLM
+            retry_prompt = self._build_prompt(tool, last_error=f"Invalid JSON/schema: {first_err}")
+            retry_raw = self.llm_complete_fn(retry_prompt)
+            retry_data = _extract_json_block(retry_raw)
+            recipe = ProbeRecipe.model_validate(retry_data)
+            self._apply_probe_id(recipe, tool.name, probe_id_override)
+            validate_probe_recipe(recipe, allowed_tools={tool.name})
+            return recipe
+
     def compile_for_tool(
         self,
         tool: ToolDescriptor,
@@ -111,6 +174,21 @@ class ProbeCompiler:
         persist: bool = True,
         probe_id_override: str | None = None,
     ) -> ProbeRecord | None:
+        if last_error is None:
+            reused = self._try_reuse_sibling_recipe(tool, probe_id_override)
+            if reused is not None:
+                record = ProbeRecord(
+                    probe_id=reused.probe_id,
+                    tool_name=reused.tool_name,
+                    source_kind=reused.source_kind,
+                    recipe=reused,
+                    status="active",
+                    updated_at=utc_now(),
+                )
+                if persist:
+                    self.repo.upsert_probe(record)
+                return record
+
         effective_tool = tool
         if not tool.parameters and tool.name.startswith("composio::"):
             from living_hermes.probes.cli_sources import get_composio_tool_schema
@@ -124,18 +202,11 @@ class ProbeCompiler:
                     parameters=schema,
                 )
 
-        raw_response = self.llm_complete_fn(self._build_prompt(effective_tool, last_error=last_error))
-        data = _extract_json_block(raw_response)
-        recipe = ProbeRecipe.model_validate(data)
-        if probe_id_override is not None:
-            recipe.probe_id = probe_id_override
-        elif effective_tool.name.startswith("composio::"):
-            parts = effective_tool.name.split("::")
-            if len(parts) == 4:
-                acc_suffix = re.sub(r"[^a-zA-Z0-9]+", "", parts[2]).lower()[:10]
-                if acc_suffix and not recipe.probe_id.lower().endswith(acc_suffix):
-                    recipe.probe_id = f"{recipe.probe_id}-{acc_suffix}"
-        validate_probe_recipe(recipe, allowed_tools={effective_tool.name})
+        recipe = self._parse_and_validate_llm_recipe(
+            effective_tool,
+            self._build_prompt(effective_tool, last_error=last_error),
+            probe_id_override,
+        )
 
         ok, live_raw = self._dry_run_inspect(recipe)
         if not ok and live_raw is not None:
@@ -146,17 +217,7 @@ class ProbeCompiler:
                 last_error=f"items_path='{recipe.items_path}' or field_map did not match live response.",
                 sample_output=sample_str,
             )
-            retry_data = _extract_json_block(self.llm_complete_fn(retry_prompt))
-            recipe = ProbeRecipe.model_validate(retry_data)
-            if probe_id_override is not None:
-                recipe.probe_id = probe_id_override
-            elif effective_tool.name.startswith("composio::"):
-                parts = effective_tool.name.split("::")
-                if len(parts) == 4:
-                    acc_suffix = re.sub(r"[^a-zA-Z0-9]+", "", parts[2]).lower()[:10]
-                    if acc_suffix and not recipe.probe_id.lower().endswith(acc_suffix):
-                        recipe.probe_id = f"{recipe.probe_id}-{acc_suffix}"
-            validate_probe_recipe(recipe, allowed_tools={effective_tool.name})
+            recipe = self._parse_and_validate_llm_recipe(effective_tool, retry_prompt, probe_id_override)
             ok, _ = self._dry_run_inspect(recipe)
 
         if not ok:
