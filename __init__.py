@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
 from datetime import datetime
 import json
 import logging
@@ -520,11 +521,13 @@ def register(ctx: Any) -> None:
             )
 
     def on_session_start(**kwargs: Any) -> None:
+        scheduler.capture_execution_context()
         _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
         _touch_if_routable(cid, platform)
 
     def on_session_end(**kwargs: Any) -> None:
+        scheduler.capture_execution_context()
         tools = _discover_hermes_tools(ctx)
         if tools:
             watcher.scan(tools)
@@ -580,6 +583,7 @@ def register(ctx: Any) -> None:
         return False
 
     def post_llm_call(**kwargs: Any) -> None:
+        scheduler.capture_execution_context()
         _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
         if platform.strip().lower() in _NON_ROUTABLE_PLATFORMS:
@@ -638,9 +642,12 @@ def register(ctx: Any) -> None:
 
     # 3. Register omnichannel slash command (/living) and CLI subcommand (hermes living)
     def _handle_slash_command(args: str = "", **kw: Any) -> str:
+        scheduler.capture_execution_context()
         cid, platform = _resolve_channel(kw)
         _touch_if_routable(cid, platform)
         if args.strip().lower() == "setup":
+            setup_ctx = contextvars.copy_context()
+
             def _run_setup_bg() -> None:
                 try:
                     tools_now = _discover_hermes_tools(ctx)
@@ -669,7 +676,7 @@ def register(ctx: Any) -> None:
                 except Exception as exc:
                     _send_gateway(cid, f"Setup do Living Hermes falhou: {exc}", None)
 
-            threading.Thread(target=_run_setup_bg, name="living-setup", daemon=True).start()
+            threading.Thread(target=setup_ctx.run, args=(_run_setup_bg,), name="living-setup", daemon=True).start()
             return (
                 "Setup do Living Hermes iniciado em background — descobrindo MCPs e CLIs autenticados "
                 "(como Composio). Acompanhe em alguns segundos com `/living probes` ou `/living status`."

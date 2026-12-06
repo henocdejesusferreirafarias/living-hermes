@@ -279,3 +279,59 @@ def test_e2e_memory_sweep_to_silent_web_check_then_proactive_alert(
     assert len(sent) == 1
     assert "edital do DETRAN-MA" in sent[0]["txt"]
     assert "https://detran.ma.gov.br/edital" in sent[0]["txt"]
+
+
+def test_background_scheduler_propagates_contextvars_to_worker_thread(
+    tmp_db: DatabaseManager,
+    repo: StorageRepository,
+):
+    import contextvars
+    import threading
+
+    profile_var: contextvars.ContextVar[str] = contextvars.ContextVar("test_profile_scope", default="unset")
+    observed: list[str] = []
+    done = threading.Event()
+
+    cfg = LivingHermesConfig(mode="shadow", tick_interval_seconds=10)
+    loops = OpenLoopManager(repo)
+    memory = MemoryBridge(repo, lambda _q: "")
+
+    class DummyDecision:
+        def evaluate_gate1(self, state):
+            return Gate1Decision(creates_or_updates_loop=False, worth_investigating=False, relevance=0.1, urgency="ignore")
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=False, notification_value=0.1)
+
+    def sweep_corpus() -> str:
+        observed.append(profile_var.get())
+        done.set()
+        return ""
+
+    sweeper = MemorySweeper(repo, loops, sweep_corpus, lambda _p: "{}")
+    watcher = CapabilityWatcher(repo, cfg)
+    compiler = ProbeCompiler(repo, lambda _p: "{}", lambda _n, _a: {})
+    probe_runner = ProbeRunner(repo, lambda _n, _a: {}, compiler)
+    bus = SignalBus(repo)
+    packer = ContextPacker(cfg.jev.max_state_chars)
+    gate = PolicyGate(cfg)
+    investigator = HermesInvestigator(cfg, repo, memory, ReadOnlyAgentInvestigator(None, None))
+    executor = ActionExecutor(cfg, repo, lambda _n, _a: {})
+    router = OmnichannelRouter(cfg, repo, lambda *_a: True)
+    feedback = FeedbackInterpreter(repo, loops, executor)
+
+    sched = LivingScheduler(
+        cfg, tmp_db, repo, watcher, compiler, probe_runner, bus, loops,
+        memory, packer, DummyDecision(), gate, investigator, executor, router, feedback,
+        memory_sweeper=sweeper,
+    )
+
+    tok = profile_var.set("hermes-default-profile")
+    try:
+        sched.start_background(lambda: [], initial_delay_seconds=0.0)
+        assert done.wait(timeout=3.0)
+    finally:
+        profile_var.reset(tok)
+        sched.stop_background(timeout=2.0)
+
+    assert observed and observed[0] == "hermes-default-profile"

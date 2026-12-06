@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -81,6 +82,13 @@ class LivingScheduler:
         self._stop_event = threading.Event()
         self._bg_lock = threading.Lock()
         self._bg_thread: threading.Thread | None = None
+        self._exec_ctx: contextvars.Context | None = None
+
+    def capture_execution_context(self) -> None:
+        """Capture current thread's ContextVars (e.g. Hermes profile/secret scope) for background ticks."""
+        current_ctx = contextvars.copy_context()
+        if self._exec_ctx is None or len(current_ctx) > 0:
+            self._exec_ctx = current_ctx
 
     def start_background(
         self,
@@ -89,6 +97,7 @@ class LivingScheduler:
     ) -> bool:
         """Start an idempotent background daemon loop ticking every tick_interval_seconds."""
         with self._bg_lock:
+            self.capture_execution_context()
             if self._bg_thread is not None and self._bg_thread.is_alive():
                 return False
             self._stop_event.clear()
@@ -99,7 +108,11 @@ class LivingScheduler:
                         return
                 while not self._stop_event.is_set():
                     try:
-                        self.run_tick(tools_provider_fn(), owner=self.owner_id)
+                        exec_ctx = self._exec_ctx
+                        if exec_ctx is not None:
+                            exec_ctx.copy().run(self.run_tick, tools_provider_fn(), owner=self.owner_id)
+                        else:
+                            self.run_tick(tools_provider_fn(), owner=self.owner_id)
                     except Exception:
                         pass
                     self._stop_event.wait(timeout=self.config.tick_interval_seconds)
