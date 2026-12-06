@@ -24,95 +24,31 @@ provides_commands:
   - living
 
 config_schema:
-  type: object
-  properties:
-    mode:
-      type: string
-      enum: ["shadow", "live"]
-      default: "shadow"
-    paused:
-      type: boolean
-      default: false
-    tick_interval_seconds:
-      type: integer
-      default: 60
-    whitelisted_probe_tools:
-      type: array
-      items:
-        type: string
-      default: []
-    jev:
-      type: object
-      properties:
-        max_state_chars:
-          type: integer
-          default: 1500
-    budgets:
-      type: object
-      properties:
-        max_jev_calls_per_day:
-          type: integer
-          default: 500
-        max_investigations_per_day:
-          type: integer
-          default: 25
-        max_notifications_per_day:
-          type: integer
-          default: 8
-        urgent_reserved_quota:
-          type: integer
-          default: 2
-        max_investigation_steps:
-          type: integer
-          default: 6
-        investigation_timeout_seconds:
-          type: number
-          default: 90.0
-    delivery:
-      type: object
-      properties:
-        routing_strategy:
-          type: string
-          enum: ["last_active", "pinned", "broadcast"]
-          default: "last_active"
-        pinned_channel:
-          type: ["string", "null"]
-          default: null
-        urgent_channels:
-          type: array
-          items:
-            type: string
-          default: []
-        broadcast_channels:
-          type: array
-          items:
-            type: string
-          default: []
-        timezone:
-          type: string
-          default: "America/Sao_Paulo"
-        quiet_hours_start:
-          type: string
-          default: "22:30"
-        quiet_hours_end:
-          type: string
-          default: "07:30"
-    autonomy:
-      type: object
-      properties:
-        default_policy:
-          type: string
-          enum: ["auto", "ask", "deny"]
-          default: "ask"
-        categories:
-          type: object
-          additionalProperties:
-            type: object
-            properties:
-              policy:
-                type: string
-                enum: ["auto", "ask", "deny"]
-              min_confidence:
-                type: number
-                minimum: 0.0
-                maximum: 1.0
+  mode:
+    type: str
+    default: "shadow"
+    description: "Operational mode: 'shadow' (dry-run logging only) or 'live' (active notifications and authorized actions)."
+  paused:
+    type: bool
+    default: false
+    description: "Pause all background polling and proactive notifications."
+  tick_interval_seconds:
+    type: int
+    default: 60
+    description: "Background scheduler wakeup interval in seconds (minimum 10)."
+  capability_scan_interval_seconds:
+    type: int
+    default: 900
+    description: "Interval in seconds between SHA-256 checks for newly added or removed MCPs/tools."
+  timezone:
+    type: str
+    default: "America/Sao_Paulo"
+    description: "Local IANA timezone used for quiet hours and delivery context."
+  routing_strategy:
+    type: str
+    default: "last_active"
+    description: "Outbound channel routing strategy: 'last_active', 'pinned', or 'broadcast'."
+  jev_max_state_chars:
+    type: int
+    default: 1500
+    description: "Hard character cap enforced by ContextPacker on every Jev System One payload."

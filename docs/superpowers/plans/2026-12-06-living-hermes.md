@@ -78,7 +78,7 @@
   - `DatabaseManager(db_path: Path | None = None, plugin_name: str = "living-hermes")` with `.connect()`, `.init_schema()`, `.acquire_lease(owner, ttl_seconds)`, `.release_lease(owner)`
   - `StorageRepository(db: DatabaseManager)` with typed CRUD methods for all 10 tables.
 
-- [ ] **Step 1: Create `pyproject.toml`, `.gitignore`, and ensure `pytest` is available (`python -m pip install pytest` or `uv pip install --system pytest`)**
+- [ ] **Step 1: Create `pyproject.toml`, `.gitignore`, and ensure `pytest` is available in your local environment**
 
 ```toml
 # pyproject.toml
@@ -4881,8 +4881,7 @@ hermes plugins enable living-hermes
 hermes plugins validate /path/to/living-hermes --install-deps
 hermes plugins doctor
 
-# 3. Configure Jev (optional; falls back gracefully if unset)
-export TYPESAFE_API_KEY="your-typesafe-api-key"
+# 3. Configure TYPESAFE_API_KEY in ~/.hermes/.env (optional; falls back gracefully if unset)
 
 # 4. One-step setup (starts safely in Shadow Mode)
 hermes living setup

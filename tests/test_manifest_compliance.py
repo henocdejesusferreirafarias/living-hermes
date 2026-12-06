@@ -34,6 +34,10 @@ def test_plugin_yaml_matches_register_ctx_exactly(tmp_path: Path):
 
     assert manifest["name"] == "living-hermes"
     assert manifest["requires_hermes"] == ">=0.22.0"
+    assert isinstance(manifest["config_schema"], dict)
+    for key, field_spec in manifest["config_schema"].items():
+        assert isinstance(field_spec, dict), f"config_schema.{key} must be a mapping"
+        assert "type" in field_spec, f"config_schema.{key} must declare 'type'"
 
     spec = importlib.util.spec_from_file_location("living_hermes_entry", root / "__init__.py")
     mod = importlib.util.module_from_spec(spec)

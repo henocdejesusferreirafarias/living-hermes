@@ -18,8 +18,7 @@ hermes plugins enable living-hermes
 hermes plugins validate /path/to/living-hermes --install-deps
 hermes plugins doctor
 
-# 3. Configure Jev (optional; falls back gracefully if unset)
-export TYPESAFE_API_KEY="your-typesafe-api-key"
+# 3. Configure TYPESAFE_API_KEY in ~/.hermes/.env (optional; falls back gracefully if unset)
 
 # 4. One-step setup (starts safely in Shadow Mode)
 hermes living setup

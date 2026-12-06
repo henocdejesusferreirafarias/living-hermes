@@ -32,7 +32,19 @@ from living_hermes.storage.repositories import StorageRepository
 def _load_config(ctx: Any) -> LivingHermesConfig:
     raw = getattr(ctx, "config", None)
     if isinstance(raw, dict):
-        return LivingHermesConfig.model_validate(raw)
+        normalized = dict(raw)
+        if "timezone" in normalized or "routing_strategy" in normalized:
+            delivery = dict(normalized.get("delivery") or {})
+            if "timezone" in normalized and "timezone" not in delivery:
+                delivery["timezone"] = normalized.pop("timezone")
+            if "routing_strategy" in normalized and "routing_strategy" not in delivery:
+                delivery["routing_strategy"] = normalized.pop("routing_strategy")
+            normalized["delivery"] = delivery
+        if "jev_max_state_chars" in normalized:
+            jev = dict(normalized.get("jev") or {})
+            jev.setdefault("max_state_chars", normalized.pop("jev_max_state_chars"))
+            normalized["jev"] = jev
+        return LivingHermesConfig.model_validate(normalized)
     return LivingHermesConfig()
 
 

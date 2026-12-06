@@ -272,7 +272,7 @@ Otherwise, if `policy == "ask"` (or confidence falls short), Living Hermes creat
 - **Examples of expected behavior:**
   - *Cinema ticket email* -> reads home city from Hermes memory -> calculates movie end time -> searches bus/ferry return schedules -> warns days ahead with concrete options.
   - *DETRAN-MA chat Open Loop* -> checks web periodically -> detects edital publication -> cross-references competing exams & user's city -> delivers structured briefing with deadlines and links.
-  - *Domain renewal email* -> recalls user's USD preference -> checks registrar auto-renew policy, live DNS, and alternative registrar price -> schedules a follow-up check if still pending.
+  - *Domain renewal email* — checks saved currency timing note, registrar auto-renew policy, live DNS, and alternative registrar price, then schedules a follow-up check if still pending.
 
 ### 6.2 Dots-Style Quality Contract (`formatter.py`)
 Every investigator output populates a structured `InvestigationResult` before rendering natural prose:
