@@ -1,0 +1,125 @@
+# living_hermes/loops/manager.py
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import re
+
+from living_hermes.models import Gate1Decision, OpenLoop, Signal
+from living_hermes.storage.repositories import StorageRepository
+
+
+def _tokens(text: str) -> set[str]:
+    return {t.lower() for t in re.findall(r"[a-zA-Z0-9À-ÿ-]{3,}", text)}
+
+
+class OpenLoopManager:
+    def __init__(self, repo: StorageRepository) -> None:
+        self.repo = repo
+
+    def match_top_k(self, signal: Signal, k: int = 5, now: datetime | None = None) -> list[OpenLoop]:
+        current = now or datetime.now(timezone.utc)
+        open_loops = self.repo.list_loops(status="open")
+        if not open_loops:
+            return []
+
+        sig_entities = {e.lower() for e in signal.entities}
+        sig_tokens = _tokens(f"{signal.title} {signal.body}")
+
+        scored: list[tuple[float, OpenLoop]] = []
+        for loop in open_loops:
+            loop_entities = {e.lower() for e in loop.entities}
+            loop_tokens = _tokens(f"{loop.topic} {loop.summary}")
+            entity_overlap = len(sig_entities & loop_entities) * 3.0
+            token_overlap = len(sig_tokens & loop_tokens) * 1.0
+            urgency_bonus = 0.0
+            if loop.due_at is not None:
+                days_left = (loop.due_at - current).total_seconds() / 86400.0
+                if -1 <= days_left <= 7:
+                    urgency_bonus = max(0.2, 2.0 - max(0.0, days_left) * 0.25)
+            score = entity_overlap + token_overlap + urgency_bonus
+            scored.append((score, loop))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [loop for _, loop in scored[:k]]
+
+    def create_or_update_from_signal(
+        self,
+        signal: Signal,
+        decision: Gate1Decision,
+        due_at: datetime | None = None,
+        next_check_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> OpenLoop:
+        current = now or datetime.now(timezone.utc)
+        existing_top = self.match_top_k(signal, k=1, now=current)
+        if existing_top:
+            candidate = existing_top[0]
+            sig_ents = {e.lower() for e in signal.entities}
+            cand_ents = {e.lower() for e in candidate.entities}
+            sig_toks = _tokens(signal.title)
+            cand_toks = _tokens(candidate.topic)
+            if (sig_ents and sig_ents & cand_ents) or (len(sig_toks & cand_toks) >= 2):
+                merged_entities = list(dict.fromkeys([*candidate.entities, *signal.entities]))[:12]
+                candidate.entities = merged_entities
+                if signal.body:
+                    candidate.summary = f"{candidate.summary} | {signal.body[:180]}".strip(" |")[:500]
+                if due_at is not None:
+                    candidate.due_at = due_at
+                if next_check_at is not None:
+                    candidate.next_check_at = next_check_at
+                candidate.updated_at = current
+                self.repo.upsert_loop(candidate)
+                return candidate
+
+        loop_hash = hashlib.sha256(f"{signal.source}:{signal.title}:{current.isoformat()}".encode("utf-8")).hexdigest()[:10]
+        kind = decision.loop_kind if decision.loop_kind != "none" else "follow_up"
+        default_next = next_check_at or (current + timedelta(hours=24))
+        loop = OpenLoop(
+            loop_id=f"loop-{loop_hash}",
+            topic=(signal.title or signal.body[:80] or "Open loop")[:120],
+            kind=kind,
+            summary=(signal.body or signal.title)[:500],
+            entities=list(signal.entities),
+            origin_source=signal.source,
+            origin_channel=signal.channel_id,
+            due_at=due_at,
+            next_check_at=default_next,
+            expires_at=current + timedelta(days=90),
+            status="open",
+            updated_at=current,
+        )
+        self.repo.upsert_loop(loop)
+        return loop
+
+    def get_due_loops(self, now: datetime | None = None) -> list[OpenLoop]:
+        current = now or datetime.now(timezone.utc)
+        due: list[OpenLoop] = []
+        for loop in self.repo.list_loops(status="open"):
+            if loop.expires_at is not None and loop.expires_at <= current:
+                loop.status = "expired"
+                loop.updated_at = current
+                self.repo.upsert_loop(loop)
+                continue
+            if loop.next_check_at is not None and loop.next_check_at <= current:
+                due.append(loop)
+        return due
+
+    def resolve_loop(self, loop_id: str, now: datetime | None = None) -> bool:
+        loop = self.repo.get_loop(loop_id)
+        if loop is None:
+            return False
+        loop.status = "resolved"
+        loop.updated_at = now or datetime.now(timezone.utc)
+        self.repo.upsert_loop(loop)
+        return True
+
+    def snooze_loop(self, loop_id: str, until: datetime, now: datetime | None = None) -> bool:
+        loop = self.repo.get_loop(loop_id)
+        if loop is None:
+            return False
+        loop.status = "open"
+        loop.next_check_at = until
+        loop.updated_at = now or datetime.now(timezone.utc)
+        self.repo.upsert_loop(loop)
+        return True
