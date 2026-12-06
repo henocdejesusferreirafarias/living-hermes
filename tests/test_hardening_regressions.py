@@ -580,3 +580,71 @@ def test_post_llm_call_includes_two_turn_sliding_window_for_short_confirmations(
     assert "DETRAN-MA" in recent
     assert "system prompt" not in recent
     assert len(recent) <= 260
+
+
+def test_post_llm_call_skips_duplicate_loop_when_hermes_schedules_cronjob(tmp_path: Path):
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("living_hermes_cron_dedup", root / "__init__.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class CronMockContext:
+        def __init__(self):
+            self.db_path = tmp_path / "cron_dedup.db"
+            self.tools: dict = {}
+            self.hooks: dict = {}
+            self.commands: dict = {}
+            self.cli_commands: dict = {}
+            self.config: dict = {"mode": "live"}
+
+        def register_tool(self, name, toolset, schema, handler):
+            self.tools[name] = handler
+
+        def register_hook(self, event_name, callback):
+            self.hooks.setdefault(event_name, []).append(callback)
+
+        def register_command(self, name, handler, description=""):
+            self.commands[name] = handler
+
+        def register_cli_command(self, name, help, setup_fn, handler_fn):
+            self.cli_commands[name] = handler_fn
+
+    ctx = CronMockContext()
+    mod.register(ctx)
+
+    # 1. Deduplication via post_tool_call
+    ctx.hooks["post_tool_call"][0](
+        tool_name="schedule_cronjob",
+        channel_id="whatsapp:5598",
+    )
+    ctx.hooks["post_llm_call"][0](
+        channel_id="whatsapp:5598",
+        platform="whatsapp",
+        user_message="Daqui a 3 dias me faz um balanço urgente dos gastos",
+        assistant_message="Agendei o cron para daqui a 3 dias.",
+    )
+    assert "Nenhum fio solto" in ctx.commands["living"]("loops")
+
+    # 2. Deduplication via conversation_history tool call in the current turn
+    ctx.hooks["post_llm_call"][0](
+        channel_id="whatsapp:5598",
+        platform="whatsapp",
+        user_message="Me lembra amanhã às 9h de pagar a fatura urgente",
+        assistant_message="Cron criado para amanhã às 9h.",
+        conversation_history=[
+            {"role": "user", "content": "Me lembra amanhã às 9h de pagar a fatura urgente"},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "schedule_cronjob"}}]},
+            {"role": "tool", "name": "schedule_cronjob", "content": "{\"ok\": true}"},
+            {"role": "assistant", "content": "Cron criado para amanhã às 9h."},
+        ],
+    )
+    assert "Nenhum fio solto" in ctx.commands["living"]("loops")
+
+    # 3. Normal turn afterwards still tracks Open Loops as expected
+    ctx.hooks["post_llm_call"][0](
+        channel_id="whatsapp:5598",
+        platform="whatsapp",
+        user_message="Estou aguardando o edital do DETRAN-MA sair",
+        assistant_message="Beleza, vamos ficar de olho.",
+    )
+    assert "DETRAN-MA" in ctx.commands["living"]("loops")

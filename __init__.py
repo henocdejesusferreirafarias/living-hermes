@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import time
 from typing import Any
 
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
@@ -559,6 +560,53 @@ def register(ctx: Any) -> None:
     def pre_llm_call(**kwargs: Any) -> None:
         return None
 
+    _CRON_SCHEDULE_TOOLS = {"schedule_cronjob", "create_cronjob", "cron_create", "cron_schedule"}
+    _recent_cron_turns: dict[str, float] = {}
+
+    def _is_cron_schedule_tool(tool_name: str) -> bool:
+        t = tool_name.strip().lower()
+        return t in _CRON_SCHEDULE_TOOLS or t.startswith("schedule_cron")
+
+    def _turn_scheduled_cron(kwargs: dict[str, Any], cid: str) -> bool:
+        now_mono = time.monotonic()
+        keys = [
+            k for k in (
+                cid,
+                str(kwargs.get("session_id") or "").strip(),
+                str(kwargs.get("session_key") or "").strip(),
+                str(kwargs.get("channel_id") or "").strip(),
+            )
+            if k
+        ]
+        found = False
+        for k in keys:
+            ts = _recent_cron_turns.pop(k, None)
+            if ts is not None and (now_mono - ts) <= 180.0:
+                found = True
+        if found:
+            return True
+
+        history = kwargs.get("conversation_history")
+        if isinstance(history, list):
+            for msg in reversed(history):
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role") or "").lower()
+                if role == "user":
+                    break
+                if role == "tool" and _is_cron_schedule_tool(str(msg.get("name") or msg.get("tool_name") or "")):
+                    return True
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        name = str(tc.get("name") or fn.get("name") or "")
+                        if _is_cron_schedule_tool(name):
+                            return True
+        return False
+
     def post_llm_call(**kwargs: Any) -> None:
         _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
@@ -575,6 +623,8 @@ def register(ctx: Any) -> None:
             or ""
         ).strip()
         if not user_text or user_text.startswith("[Living Hermes"):
+            return
+        if _turn_scheduled_cron(kwargs, cid):
             return
         recent_ctx = _extract_recent_turns(kwargs.get("conversation_history"), user_text)
         result = scheduler.ingest_conversation(
@@ -594,7 +644,19 @@ def register(ctx: Any) -> None:
                 _send_gateway(target_cid, str(result["reply"]), None)
 
     def post_tool_call(**kwargs: Any) -> None:
-        return None
+        tool_name = str(kwargs.get("tool_name") or kwargs.get("name") or "").strip()
+        if not _is_cron_schedule_tool(tool_name):
+            return
+        now_mono = time.monotonic()
+        bound_key = _bound_gateway_session_key()
+        for k in (
+            str(kwargs.get("channel_id") or "").strip(),
+            str(kwargs.get("session_key") or "").strip(),
+            str(kwargs.get("session_id") or "").strip(),
+            bound_key,
+        ):
+            if k:
+                _recent_cron_turns[k] = now_mono
 
     ctx.register_hook("on_session_start", on_session_start)
     ctx.register_hook("on_session_end", on_session_end)
