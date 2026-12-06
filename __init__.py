@@ -640,6 +640,27 @@ def register(ctx: Any) -> None:
     ctx.register_hook("post_llm_call", post_llm_call)
     ctx.register_hook("post_tool_call", post_tool_call)
 
+    # 2b. Register official Hermes idle task (runs under the gateway's profile secret scope!)
+    reg_idle = getattr(ctx, "register_idle_task", None)
+    if callable(reg_idle):
+        def _idle_memory_sweep(_run: Any) -> str:
+            scheduler.capture_execution_context()
+            swept = memory_sweeper.sweep(force=False)
+            if swept:
+                return f"Discovered {len(swept)} Open Loop(s) from memory: {', '.join(lp.topic for lp in swept)}"
+            return "Memory unchanged; no new Open Loops."
+
+        try:
+            reg_idle(
+                "memory-sweep",
+                _idle_memory_sweep,
+                interval_hours=24.0,
+                min_idle_hours=0.0,
+                first_run="immediate",
+            )
+        except Exception:
+            pass
+
     # 3. Register omnichannel slash command (/living) and CLI subcommand (hermes living)
     def _handle_slash_command(args: str = "", **kw: Any) -> str:
         scheduler.capture_execution_context()

@@ -87,7 +87,7 @@ class LivingScheduler:
     def capture_execution_context(self) -> None:
         """Capture current thread's ContextVars (e.g. Hermes profile/secret scope) for background ticks."""
         current_ctx = contextvars.copy_context()
-        if self._exec_ctx is None or len(current_ctx) > 0:
+        if self._exec_ctx is None or len(current_ctx) >= len(self._exec_ctx):
             self._exec_ctx = current_ctx
 
     def start_background(
