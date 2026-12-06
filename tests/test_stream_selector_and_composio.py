@@ -138,6 +138,29 @@ def test_probe_recipe_normalizes_null_field_map_and_cursor_variants():
     assert rec.field_map.url == ""
 
 
+def test_multi_account_composio_probes_get_unique_probe_ids(repo: StorageRepository):
+    def fake_llm(prompt: str) -> str:
+        # LLM suggests the same probe_id for both Gmail accounts
+        tool_name = "composio::gmail::ca_acc1::GMAIL_FETCH_EMAILS" if "ca_acc1" in prompt else "composio::gmail::ca_acc2::GMAIL_FETCH_EMAILS"
+        return json.dumps({
+            "probe_id": "gmail-fetch-emails",
+            "tool_name": tool_name,
+            "source_kind": "email",
+            "args_template": {},
+            "items_path": "messages",
+            "field_map": {"id": "id", "title": "subject"},
+            "cursor_strategy": "timestamp",
+            "poll_interval_seconds": 300,
+        })
+
+    compiler = ProbeCompiler(repo=repo, llm_complete_fn=fake_llm, tool_invoker_fn=lambda n, a: {"messages": []})
+    r1 = compiler.compile_for_tool(ToolDescriptor(name="composio::gmail::ca_acc1::GMAIL_FETCH_EMAILS", toolset="composio:gmail:a", description="Fetch", parameters={"type": "object"}))
+    r2 = compiler.compile_for_tool(ToolDescriptor(name="composio::gmail::ca_acc2::GMAIL_FETCH_EMAILS", toolset="composio:gmail:b", description="Fetch", parameters={"type": "object"}))
+    assert r1 is not None and r2 is not None
+    assert r1.probe_id != r2.probe_id
+    assert len(repo.list_probes()) == 2
+
+
 def test_probe_compiler_refines_from_live_json_sample_on_first_mismatch(repo: StorageRepository):
     calls = 0
 

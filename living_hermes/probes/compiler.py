@@ -126,6 +126,12 @@ class ProbeCompiler:
         recipe = ProbeRecipe.model_validate(data)
         if probe_id_override is not None:
             recipe.probe_id = probe_id_override
+        elif effective_tool.name.startswith("composio::"):
+            parts = effective_tool.name.split("::")
+            if len(parts) == 4:
+                acc_suffix = re.sub(r"[^a-zA-Z0-9]+", "", parts[2]).lower()[:10]
+                if acc_suffix and not recipe.probe_id.lower().endswith(acc_suffix):
+                    recipe.probe_id = f"{recipe.probe_id}-{acc_suffix}"
         validate_probe_recipe(recipe, allowed_tools={effective_tool.name})
 
         ok, live_raw = self._dry_run_inspect(recipe)
@@ -141,6 +147,12 @@ class ProbeCompiler:
             recipe = ProbeRecipe.model_validate(retry_data)
             if probe_id_override is not None:
                 recipe.probe_id = probe_id_override
+            elif effective_tool.name.startswith("composio::"):
+                parts = effective_tool.name.split("::")
+                if len(parts) == 4:
+                    acc_suffix = re.sub(r"[^a-zA-Z0-9]+", "", parts[2]).lower()[:10]
+                    if acc_suffix and not recipe.probe_id.lower().endswith(acc_suffix):
+                        recipe.probe_id = f"{recipe.probe_id}-{acc_suffix}"
             validate_probe_recipe(recipe, allowed_tools={effective_tool.name})
             ok, _ = self._dry_run_inspect(recipe)
 
