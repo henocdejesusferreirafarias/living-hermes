@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import re
 from typing import Any
 
 from living_hermes.capability_watcher.watcher import ToolDescriptor
@@ -12,12 +13,20 @@ from living_hermes.probes.entities import extract_entities
 from living_hermes.probes.schema import extract_by_path
 from living_hermes.storage.repositories import StorageRepository
 
-_AUTH_MARKERS = ("401", "403", "unauthorized", "forbidden", "token expired", "invalid_grant", "auth")
+_AUTH_PATTERNS = (
+    re.compile(r"\b401\b"),
+    re.compile(r"\b403\b"),
+    re.compile(r"\bunauthorized\b", re.IGNORECASE),
+    re.compile(r"\bforbidden\b", re.IGNORECASE),
+    re.compile(r"\btoken expired\b", re.IGNORECASE),
+    re.compile(r"\binvalid_grant\b", re.IGNORECASE),
+    re.compile(r"\bauth(?:entication|orization)?[\s_-]*(?:error|failed|expired|required)\b", re.IGNORECASE),
+)
 
 
 def _is_auth_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(marker in msg for marker in _AUTH_MARKERS)
+    msg = str(exc)
+    return any(pattern.search(msg) for pattern in _AUTH_PATTERNS)
 
 
 class ProbeRunner:

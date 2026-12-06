@@ -76,10 +76,18 @@ class ProbeCompiler:
             return False
         return extract_by_path(sample, recipe.field_map.id) is not None and extract_by_path(sample, recipe.field_map.title) is not None
 
-    def compile_for_tool(self, tool: ToolDescriptor, last_error: str | None = None) -> ProbeRecord | None:
+    def compile_for_tool(
+        self,
+        tool: ToolDescriptor,
+        last_error: str | None = None,
+        persist: bool = True,
+        probe_id_override: str | None = None,
+    ) -> ProbeRecord | None:
         raw_response = self.llm_complete_fn(self._build_prompt(tool, last_error=last_error))
         data = _extract_json_block(raw_response)
         recipe = ProbeRecipe.model_validate(data)
+        if probe_id_override is not None:
+            recipe.probe_id = probe_id_override
         validate_probe_recipe(recipe, allowed_tools={tool.name})
         if not self._dry_run_validate(recipe):
             return None
@@ -91,7 +99,8 @@ class ProbeCompiler:
             status="active",
             updated_at=utc_now(),
         )
-        self.repo.upsert_probe(record)
+        if persist:
+            self.repo.upsert_probe(record)
         return record
 
     def heal_probe(self, probe: ProbeRecord, tool: ToolDescriptor) -> bool:
@@ -103,7 +112,12 @@ class ProbeCompiler:
         probe.heal_attempts += 1
         self.repo.upsert_probe(probe)
         try:
-            recompiled = self.compile_for_tool(tool, last_error=probe.last_error)
+            recompiled = self.compile_for_tool(
+                tool,
+                last_error=probe.last_error,
+                persist=False,
+                probe_id_override=probe.probe_id,
+            )
         except Exception as exc:
             probe.last_error = str(exc)
             probe.status = "disabled_error" if probe.heal_attempts >= 2 else "active"

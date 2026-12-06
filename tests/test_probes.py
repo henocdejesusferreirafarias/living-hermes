@@ -161,3 +161,69 @@ def test_schema_drift_triggers_single_shot_auto_heal_after_3_failures(repo: Stor
     updated = repo.get_probe("p-drift")
     assert updated.status == "active"
     assert updated.recipe.items_path == "data.items"
+
+
+def test_heal_probe_does_not_create_orphan_row_when_llm_changes_probe_id(repo: StorageRepository):
+    def fake_llm(prompt: str) -> str:
+        return json.dumps({
+            "probe_id": "llm-invented-new-id",
+            "tool_name": "gmail_list_messages",
+            "source_kind": "email",
+            "args_template": {},
+            "items_path": "data.items",
+            "field_map": {"id": "uid", "title": "header"},
+            "cursor_strategy": "id_set",
+            "poll_interval_seconds": 60,
+        })
+
+    def drifted_tool(tool_name: str, args: dict):
+        return {"data": {"items": [{"uid": "x1", "header": "New schema item"}]}}
+
+    old_recipe = ProbeRecipe(
+        probe_id="p-original",
+        tool_name="gmail_list_messages",
+        source_kind="email",
+        items_path="messages",
+        field_map=ProbeFieldMap(id="id", title="subject"),
+        poll_interval_seconds=60,
+    )
+    probe = ProbeRecord(
+        probe_id="p-original",
+        tool_name="gmail_list_messages",
+        source_kind="email",
+        recipe=old_recipe,
+        last_error="Expected list at items_path='messages'",
+    )
+    repo.upsert_probe(probe)
+
+    tool = ToolDescriptor(name="gmail_list_messages", toolset="gmail", description="List emails", parameters={})
+    compiler = ProbeCompiler(repo=repo, llm_complete_fn=fake_llm, tool_invoker_fn=drifted_tool)
+
+    assert compiler.heal_probe(probe, tool) is True
+    probes = repo.list_probes()
+    assert len(probes) == 1
+    assert probes[0].probe_id == "p-original"
+    assert probes[0].recipe.probe_id == "p-original"
+    assert probes[0].recipe.items_path == "data.items"
+
+
+def test_non_auth_error_with_author_or_4012_does_not_pause_as_auth_error(repo: StorageRepository):
+    def failing_schema_tool(tool_name: str, args: dict):
+        raise ValueError("Missing field 'author' in item 4012")
+
+    recipe = ProbeRecipe(
+        probe_id="p-non-auth",
+        tool_name="gmail_list_messages",
+        source_kind="email",
+        items_path="messages",
+        field_map=ProbeFieldMap(id="id", title="subject"),
+    )
+    repo.upsert_probe(ProbeRecord(probe_id="p-non-auth", tool_name="gmail_list_messages", source_kind="email", recipe=recipe))
+
+    runner = ProbeRunner(repo=repo, tool_invoker_fn=failing_schema_tool)
+    signals = runner.run_due_probes(now=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc))
+
+    probe = repo.get_probe("p-non-auth")
+    assert probe.status == "active"
+    assert probe.consecutive_failures == 1
+    assert signals == []
