@@ -1,0 +1,58 @@
+name: living-hermes
+version: "0.1.0"
+description: "Always-on proactivity and configurable autonomy for Hermes Agent powered by compiled deterministic probes and Jev System One decision models."
+requires_hermes: ">=0.22.0"
+
+requires_env:
+  - name: TYPESAFE_API_KEY
+    required: false
+    description: "TypeSafe AI API key for Jev System One decision model (falls back gracefully when unset)."
+
+provides_tools:
+  - living_status
+  - living_manage_loops
+  - living_manage_autonomy
+
+provides_hooks:
+  - on_session_start
+  - on_session_end
+  - pre_llm_call
+  - post_llm_call
+  - post_tool_call
+
+provides_commands:
+  - living
+
+config_schema:
+  type: object
+  properties:
+    mode:
+      type: string
+      enum: ["shadow", "live"]
+      default: "shadow"
+    tick_interval_seconds:
+      type: integer
+      default: 60
+    jev:
+      type: object
+      properties:
+        max_state_chars:
+          type: integer
+          default: 1500
+    delivery:
+      type: object
+      properties:
+        routing_strategy:
+          type: string
+          enum: ["last_active", "pinned", "broadcast"]
+          default: "last_active"
+        timezone:
+          type: string
+          default: "America/Sao_Paulo"
+    autonomy:
+      type: object
+      properties:
+        default_policy:
+          type: string
+          enum: ["auto", "ask", "deny"]
+          default: "ask"
