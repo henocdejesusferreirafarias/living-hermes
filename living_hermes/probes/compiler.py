@@ -69,10 +69,16 @@ class ProbeCompiler:
             f"Description: {tool.description}\n"
             f"Parameters schema: {json.dumps(tool.parameters, ensure_ascii=False)}\n"
             f"{err_note}{sample_note}\n"
-            "Return ONLY valid JSON matching fields: probe_id, tool_name, source_kind, "
-            "args_template, items_path, field_map{id,title,body,actor,timestamp,url}, "
-            "cursor_strategy, poll_interval_seconds. "
-            "Use small page sizes (e.g. max_results/limit 10-20) and exact tool_name."
+            "Return ONLY valid JSON matching fields:\n"
+            "- probe_id (short unique slug string)\n"
+            "- tool_name (exact Tool name above)\n"
+            "- source_kind (one of: email, calendar, repo, tasks, feed, custom)\n"
+            "- args_template (JSON object with small page size like 10-20; omit optional filters unless needed)\n"
+            "- items_path (dot-separated path to the list of items, e.g. 'data.messages' or 'data.items')\n"
+            "- field_map: {id, title, body, actor, timestamp, url} (all strings; use \"\" never null for unused fields)\n"
+            "- cursor_strategy (EXACTLY one string: 'timestamp', 'opaque_token', or 'id_set')\n"
+            "- cursor_response_path (string, e.g. 'data.nextPageToken' or \"\")\n"
+            "- poll_interval_seconds (integer between 60 and 86400, e.g. 300)."
         )
 
     def _dry_run_inspect(self, recipe: ProbeRecipe) -> tuple[bool, Any]:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now() -> datetime:
@@ -25,6 +25,11 @@ class ProbeFieldMap(BaseModel):
     timestamp: str = ""
     url: str = ""
 
+    @field_validator("body", "actor", "timestamp", "url", mode="before")
+    @classmethod
+    def _coerce_none_to_empty(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
 
 class ProbeRecipe(BaseModel):
     probe_id: str
@@ -36,6 +41,41 @@ class ProbeRecipe(BaseModel):
     cursor_strategy: Literal["timestamp", "opaque_token", "id_set"] = "timestamp"
     cursor_response_path: str = ""
     poll_interval_seconds: int = Field(default=300, ge=60, le=86400)
+
+    @field_validator("items_path", "cursor_response_path", mode="before")
+    @classmethod
+    def _coerce_optional_paths(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
+    @field_validator("source_kind", mode="before")
+    @classmethod
+    def _normalize_source_kind(cls, v: Any) -> str:
+        allowed = {"email", "calendar", "repo", "tasks", "feed", "conversation", "loop_due", "custom"}
+        s = str(v or "custom").strip().lower()
+        if s in allowed:
+            return s
+        if "mail" in s:
+            return "email"
+        if "cal" in s or "event" in s:
+            return "calendar"
+        if "git" in s or "repo" in s:
+            return "repo"
+        return "custom"
+
+    @field_validator("cursor_strategy", mode="before")
+    @classmethod
+    def _normalize_cursor_strategy(cls, v: Any) -> str:
+        if isinstance(v, dict):
+            raw = " ".join(str(x).lower() for x in v.values())
+        else:
+            raw = str(v or "").strip().lower()
+        if raw in {"timestamp", "opaque_token", "id_set"}:
+            return raw
+        if "token" in raw or "cursor" in raw or "page" in raw or "sync" in raw:
+            return "opaque_token"
+        if "time" in raw or "date" in raw or "window" in raw or "since" in raw:
+            return "timestamp"
+        return "id_set"
 
 
 class ProbeRecord(BaseModel):

@@ -120,6 +120,24 @@ def test_stream_selector_excludes_by_thread_id_single_record_tools():
     assert [t.name for t in picked] == ["composio::gmail::ca_1::GMAIL_FETCH_EMAILS"]
 
 
+def test_probe_recipe_normalizes_null_field_map_and_cursor_variants():
+    from living_hermes.models import ProbeRecipe
+
+    rec = ProbeRecipe.model_validate({
+        "probe_id": "gcal-1",
+        "tool_name": "composio::googlecalendar::ca_1::GOOGLECALENDAR_EVENTS_LIST",
+        "source_kind": "google_calendar",
+        "items_path": "data.items",
+        "field_map": {"id": "id", "title": "summary", "body": None, "actor": None, "timestamp": "start.dateTime", "url": None},
+        "cursor_strategy": "time_window",
+        "poll_interval_seconds": 300,
+    })
+    assert rec.source_kind == "calendar"
+    assert rec.cursor_strategy == "timestamp"
+    assert rec.field_map.body == ""
+    assert rec.field_map.url == ""
+
+
 def test_probe_compiler_refines_from_live_json_sample_on_first_mismatch(repo: StorageRepository):
     calls = 0
 
