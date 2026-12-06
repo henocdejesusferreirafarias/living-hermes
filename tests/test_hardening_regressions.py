@@ -523,3 +523,24 @@ def test_background_scheduler_is_idempotent_and_stops_cleanly(tmp_db: DatabaseMa
     sched.stop_background(timeout=2.0)
     assert sched._bg_thread is None
 
+
+
+def test_post_llm_call_includes_two_turn_sliding_window_for_short_confirmations(tmp_path: Path):
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("living_hermes_window_test", root / "__init__.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    recent = mod._extract_recent_turns(
+        history=[
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "Estou esperando sair o edital do DETRAN-MA."},
+            {"role": "assistant", "content": "Quer que eu acompanhe o edital do DETRAN-MA pra você?"},
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "Combinado!"},
+        ],
+        current_user_text="ok",
+    )
+    assert "DETRAN-MA" in recent
+    assert "system prompt" not in recent
+    assert len(recent) <= 260

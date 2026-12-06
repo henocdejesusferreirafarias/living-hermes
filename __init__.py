@@ -130,6 +130,55 @@ def _discover_hermes_tools(ctx: Any) -> list[ToolDescriptor]:
     return descriptors
 
 
+def _extract_recent_turns(
+    history: Any,
+    current_user_text: str,
+    max_messages: int = 4,
+    max_chars: int = 260,
+) -> str:
+    """Build a compact deterministic 2-turn sliding window from Hermes conversation_history."""
+    if not isinstance(history, list) or not history:
+        return ""
+    cleaned: list[tuple[str, str]] = []
+    for msg in history:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").lower()
+        if role not in {"user", "assistant"}:
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            text_parts = [
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            text = " ".join(text_parts)
+        else:
+            text = str(content or "")
+        text = " ".join(text.split()).strip()
+        if not text or text.startswith("[Living Hermes"):
+            continue
+        cleaned.append((role, text))
+
+    # Drop the current turn if it is already at the tail of history
+    if cleaned and cleaned[-1][0] == "assistant":
+        cleaned.pop()
+    if cleaned and cleaned[-1][0] == "user" and cleaned[-1][1] == " ".join(current_user_text.split()).strip():
+        cleaned.pop()
+
+    tail = cleaned[-max_messages:]
+    if not tail:
+        return ""
+    per_msg = max(35, (max_chars // len(tail)) - 6)
+    formatted = [
+        f"{'U' if r == 'user' else 'A'}: {t[:per_msg]}"
+        for r, t in tail
+    ]
+    joined = " | ".join(formatted)
+    return joined[:max_chars]
+
+
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
     match = re.search(r"\{.*\}", raw, re.DOTALL)
     if not match:
@@ -499,12 +548,14 @@ def register(ctx: Any) -> None:
         ).strip()
         if not user_text or user_text.startswith("[Living Hermes"):
             return
+        recent_ctx = _extract_recent_turns(kwargs.get("conversation_history"), user_text)
         result = scheduler.ingest_conversation(
             channel_id=cid,
             platform=platform,
             user_text=user_text,
             assistant_text=assistant_text,
             supports_buttons=platform in {"telegram", "discord", "slack"},
+            recent_context=recent_ctx,
         )
         if result.get("handled_as_feedback") and result.get("reply"):
             _send_gateway(cid, str(result["reply"]), None)

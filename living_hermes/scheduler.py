@@ -253,6 +253,7 @@ class LivingScheduler:
         user_text: str,
         assistant_text: str = "",
         supports_buttons: bool = False,
+        recent_context: str = "",
         now: datetime | None = None,
     ) -> dict[str, Any]:
         current = now or datetime.now(timezone.utc)
@@ -268,7 +269,14 @@ class LivingScheduler:
         if fb_reply is not None:
             return {"handled_as_feedback": True, "reply": fb_reply}
 
-        sig = self.signal_bus.from_conversation_turn(channel_id, platform, user_text, assistant_text, now=current)
+        sig = self.signal_bus.from_conversation_turn(
+            channel_id,
+            platform,
+            user_text,
+            assistant_text,
+            recent_context=recent_context,
+            now=current,
+        )
         result = self.process_signal(sig, now=current)
         return {"handled_as_feedback": False, **result}
 

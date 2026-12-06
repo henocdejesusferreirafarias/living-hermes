@@ -19,10 +19,12 @@ class SignalBus:
         platform: str,
         user_text: str,
         assistant_text: str = "",
+        recent_context: str = "",
         now: datetime | None = None,
     ) -> Signal:
         ts = now or datetime.now(timezone.utc)
-        combined = f"{user_text}\n{assistant_text}".strip()
+        parts = [p for p in (f"[Contexto recente] {recent_context}" if recent_context else "", user_text, assistant_text) if p]
+        combined = "\n".join(parts).strip()
         digest = hashlib.sha256(f"{channel_id}:{ts.isoformat()}:{combined}".encode("utf-8")).hexdigest()[:16]
         title = user_text.strip().splitlines()[0][:100] if user_text.strip() else "Conversation turn"
         sig = Signal(
@@ -32,7 +34,7 @@ class SignalBus:
             channel_id=channel_id,
             actor="user",
             title=title,
-            body=combined[:1200],
+            body=combined[:1500],
             entities=extract_entities(combined),
             metadata={"platform": platform},
             created_at=ts,
