@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+import uuid
+
+from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
+from living_hermes.config import LivingHermesConfig
+from living_hermes.decision.context_packer import ContextPacker
+from living_hermes.decision.engine import DecisionEngine
+from living_hermes.decision.policy_gate import PolicyGate
+from living_hermes.delivery.feedback import FeedbackInterpreter
+from living_hermes.delivery.router import OmnichannelRouter
+from living_hermes.investigator.executor import ActionExecutor
+from living_hermes.investigator.formatter import render_dots_message
+from living_hermes.investigator.runner import HermesInvestigator
+from living_hermes.loops.manager import OpenLoopManager
+from living_hermes.memory_bridge.bridge import MemoryBridge
+from living_hermes.models import ChannelActivity, PendingApproval, Signal
+from living_hermes.probes.compiler import ProbeCompiler
+from living_hermes.probes.runner import ProbeRunner
+from living_hermes.signals.bus import SignalBus
+from living_hermes.storage.db import DatabaseManager
+from living_hermes.storage.repositories import StorageRepository
+
+
+class LivingScheduler:
+    """Orchestrates Layer 0 -> Layer 1 (Jev) -> Layer 2 (Investigator & Delivery)."""
+
+    def __init__(
+        self,
+        config: LivingHermesConfig,
+        db: DatabaseManager,
+        repo: StorageRepository,
+        watcher: CapabilityWatcher,
+        compiler: ProbeCompiler,
+        probe_runner: ProbeRunner,
+        signal_bus: SignalBus,
+        loops: OpenLoopManager,
+        memory_bridge: MemoryBridge,
+        packer: ContextPacker,
+        decision_engine: DecisionEngine,
+        policy_gate: PolicyGate,
+        investigator: HermesInvestigator,
+        executor: ActionExecutor,
+        router: OmnichannelRouter,
+        feedback: FeedbackInterpreter,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.repo = repo
+        self.watcher = watcher
+        self.compiler = compiler
+        self.probe_runner = probe_runner
+        self.signal_bus = signal_bus
+        self.loops = loops
+        self.memory_bridge = memory_bridge
+        self.packer = packer
+        self.decision_engine = decision_engine
+        self.policy_gate = policy_gate
+        self.investigator = investigator
+        self.executor = executor
+        self.router = router
+        self.feedback = feedback
+
+    def process_signal(self, signal: Signal, now: datetime | None = None) -> dict[str, Any]:
+        current = now or datetime.now(timezone.utc)
+        date_key = current.strftime("%Y-%m-%d")
+
+        if self.repo.get_budget(date_key)["jev_calls"] >= self.config.budgets.max_jev_calls_per_day:
+            return {"signal_id": signal.signal_id, "status": "jev_budget_exhausted"}
+
+        matched_loops = self.loops.match_top_k(signal, k=5, now=current)
+        user_card = self.memory_bridge.get_user_card(max_chars=250, now=current)
+        prefs = self.repo.list_preferences()
+
+        # Layer 1 — Gate 1
+        g1_state = self.packer.pack_gate1(signal, matched_loops, user_card, prefs, now=current)
+        self.repo.increment_budget(date_key, jev_calls=1)
+        g1 = self.decision_engine.evaluate_gate1(g1_state)
+        self.repo.save_signal(signal, gate1=g1, status=g1.urgency)
+
+        active_loop = matched_loops[0] if matched_loops else None
+        if g1.creates_or_updates_loop:
+            active_loop = self.loops.create_or_update_from_signal(signal, g1, now=current)
+
+        if not g1.worth_investigating or g1.urgency in {"ignore", "defer"}:
+            return {
+                "signal_id": signal.signal_id,
+                "status": g1.urgency,
+                "loop_id": active_loop.loop_id if active_loop else None,
+            }
+
+        # Layer 2 — System 2 Investigation
+        urgent = g1.urgency == "urgent_interrupt"
+        finding = self.investigator.investigate(signal, matched_loops, urgent=urgent, now=current)
+        if finding is None:
+            return {"signal_id": signal.signal_id, "status": "investigation_budget_exhausted"}
+
+        if finding.next_check_at is not None and active_loop is not None:
+            self.loops.snooze_loop(active_loop.loop_id, until=finding.next_check_at, now=current)
+
+        # Layer 1 — Gate 2 (Policy & Delivery)
+        usage = self.repo.get_budget(date_key)
+        last_ch = self.repo.get_last_active_channel()
+        hrs_since = None
+        if active_loop and active_loop.last_notified_at:
+            hrs_since = round((current - active_loop.last_notified_at).total_seconds() / 3600.0, 1)
+        g2_state = self.packer.pack_gate2(
+            finding=finding,
+            delivery_ctx={
+                "local_hour": current.hour,
+                "in_quiet_hours": self.router.is_quiet_hours(current),
+                "sent_today": usage["notifications_sent"],
+                "daily_cap": self.config.budgets.max_notifications_per_day,
+                "hrs_since_topic_msg": hrs_since,
+                "last_channel": last_ch.channel_id if last_ch else "",
+            },
+            preferences=prefs,
+        )
+        self.repo.increment_budget(date_key, jev_calls=1)
+        g2 = self.decision_engine.evaluate_gate2(g2_state)
+
+        outcome = self.policy_gate.evaluate_action(finding.proposed_action, g2)
+        action_note = ""
+        pending_approval: PendingApproval | None = None
+
+        if outcome.decision == "auto_execute" and finding.proposed_action is not None:
+            audit = self.executor.execute(finding.proposed_action, jev_confidence=outcome.confidence, now=current)
+            action_note = f"Ação executada automaticamente ({audit.audit_id}): {audit.result_summary}"
+        elif outcome.decision == "ask_approval" and finding.proposed_action is not None:
+            target_channels = self.router.resolve_target_channels(urgent=urgent)
+            pending_approval = PendingApproval(
+                approval_id=f"apr-{uuid.uuid4().hex[:8]}",
+                loop_id=active_loop.loop_id if active_loop else None,
+                category=finding.proposed_action.category,
+                tool_name=finding.proposed_action.tool_name,
+                args=finding.proposed_action.args,
+                summary=finding.proposed_action.summary or finding.topic,
+                jev_confidence=outcome.confidence,
+                channel_id=target_channels[0].channel_id if target_channels else "cli",
+                created_at=current,
+            )
+            self.repo.save_approval(pending_approval)
+
+        delivered: list[str] = []
+        if g2.should_notify_now or pending_approval is not None or urgent:
+            rendered = render_dots_message(finding, action_note=action_note)
+            delivered = self.router.deliver(
+                topic=finding.topic,
+                text=rendered,
+                urgent=urgent,
+                approval=pending_approval,
+                loop=active_loop,
+                now=current,
+            )
+
+        return {
+            "signal_id": signal.signal_id,
+            "status": "processed",
+            "policy_decision": outcome.decision,
+            "delivered_to": delivered,
+            "loop_id": active_loop.loop_id if active_loop else None,
+        }
+
+    def ingest_conversation(
+        self,
+        channel_id: str,
+        platform: str,
+        user_text: str,
+        assistant_text: str = "",
+        supports_buttons: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        current = now or datetime.now(timezone.utc)
+        self.repo.touch_channel(
+            ChannelActivity(
+                channel_id=channel_id,
+                platform=platform,
+                last_seen_at=current,
+                supports_buttons=supports_buttons,
+            )
+        )
+        fb_reply = self.feedback.handle_user_message(channel_id, platform, user_text, now=current)
+        if fb_reply is not None:
+            return {"handled_as_feedback": True, "reply": fb_reply}
+
+        sig = self.signal_bus.from_conversation_turn(channel_id, platform, user_text, assistant_text, now=current)
+        result = self.process_signal(sig, now=current)
+        return {"handled_as_feedback": False, **result}
+
+    def run_tick(
+        self,
+        tools: list[ToolDescriptor],
+        now: datetime | None = None,
+        owner: str = "living-scheduler",
+    ) -> dict[str, Any]:
+        if self.config.paused:
+            return {"skipped": "paused"}
+        current = now or datetime.now(timezone.utc)
+        if not self.db.acquire_lease(owner, ttl_seconds=self.config.tick_interval_seconds, now=current):
+            return {"skipped": "lease_held"}
+
+        try:
+            diff = self.watcher.scan(tools)
+            compiled: list[str] = []
+            for candidate in diff.added_read_candidates:
+                rec = self.compiler.compile_for_tool(candidate)
+                if rec is not None:
+                    compiled.append(rec.probe_id)
+
+            tools_by_name = {t.name: t for t in tools}
+            probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
+            due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in self.loops.get_due_loops(now=current)]
+
+            outcomes = [self.process_signal(sig, now=current) for sig in [*probe_signals, *due_signals]]
+            return {
+                "capabilities_changed": diff.changed,
+                "compiled_probes": compiled,
+                "paused_probes": diff.paused_probes,
+                "signals_processed": len(outcomes),
+                "outcomes": outcomes,
+            }
+        finally:
+            self.db.release_lease(owner)
