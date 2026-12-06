@@ -471,6 +471,28 @@ def register(ctx: Any) -> None:
         handler=commands.handle_tool_register_cli_probe,
     )
 
+    _NON_ROUTABLE_PLATFORMS = {"curator", "cron", "subagent", "delegated", "internal"}
+    _BARE_SESSION_ID_RE = re.compile(r"^\d{8}_\d{6}_[a-f0-9]+$")
+
+    def _bound_gateway_session_key() -> str:
+        try:
+            from gateway import session_context  # type: ignore[import-not-found]
+            fn = getattr(session_context, "bound_session_key", None)
+            if callable(fn):
+                return str(fn() or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def _is_routable_channel(cid: str, platform: str) -> bool:
+        if not cid or cid == "cli":
+            return False
+        if platform.strip().lower() in _NON_ROUTABLE_PLATFORMS:
+            return False
+        if _BARE_SESSION_ID_RE.match(cid):
+            return False
+        return True
+
     def _resolve_channel(kwargs: dict[str, Any]) -> tuple[str, str]:
         surface_fn = getattr(ctx, "session_surface", None)
         surface = ""
@@ -479,15 +501,29 @@ def register(ctx: Any) -> None:
                 surface = str(surface_fn() or "")
             except Exception:
                 surface = ""
-        cid = str(
-            kwargs.get("channel_id")
-            or kwargs.get("session_key")
-            or kwargs.get("session_id")
+        platform = str(kwargs.get("platform") or kwargs.get("source") or surface or "").strip()
+        explicit_cid = str(kwargs.get("channel_id") or kwargs.get("session_key") or "").strip()
+        bound_key = "" if explicit_cid or platform.lower() in _NON_ROUTABLE_PLATFORMS else _bound_gateway_session_key()
+        cid = (
+            explicit_cid
+            or bound_key
+            or str(kwargs.get("session_id") or "").strip()
             or surface
             or "cli"
         )
-        platform = str(kwargs.get("platform") or kwargs.get("source") or surface or cid.split(":")[0])
+        if not platform:
+            platform = cid.split(":")[0]
         return cid, platform
+
+    def _touch_if_routable(cid: str, platform: str) -> None:
+        if _is_routable_channel(cid, platform):
+            scheduler.repo.touch_channel(
+                ChannelActivity(
+                    channel_id=cid,
+                    platform=platform,
+                    supports_buttons=platform in {"telegram", "discord", "slack"},
+                )
+            )
 
     # 2. Register official Hermes hooks (must match plugin.yaml provides_hooks)
     def _is_gateway_process() -> bool:
@@ -513,13 +549,7 @@ def register(ctx: Any) -> None:
     def on_session_start(**kwargs: Any) -> None:
         _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
-        scheduler.repo.touch_channel(
-            ChannelActivity(
-                channel_id=cid,
-                platform=platform,
-                supports_buttons=platform in {"telegram", "discord", "slack"},
-            )
-        )
+        _touch_if_routable(cid, platform)
 
     def on_session_end(**kwargs: Any) -> None:
         tools = _discover_hermes_tools(ctx)
@@ -532,13 +562,11 @@ def register(ctx: Any) -> None:
     def post_llm_call(**kwargs: Any) -> None:
         _ensure_background_started(0.0)
         cid, platform = _resolve_channel(kwargs)
-        scheduler.repo.touch_channel(
-            ChannelActivity(
-                channel_id=cid,
-                platform=platform,
-                supports_buttons=platform in {"telegram", "discord", "slack"},
-            )
-        )
+        if platform.strip().lower() in _NON_ROUTABLE_PLATFORMS:
+            return
+        routable = _is_routable_channel(cid, platform)
+        if routable:
+            _touch_if_routable(cid, platform)
         user_text = str(kwargs.get("user_message") or kwargs.get("prompt") or "").strip()
         assistant_text = str(
             kwargs.get("assistant_response")
@@ -550,7 +578,7 @@ def register(ctx: Any) -> None:
             return
         recent_ctx = _extract_recent_turns(kwargs.get("conversation_history"), user_text)
         result = scheduler.ingest_conversation(
-            channel_id=cid,
+            channel_id=cid if routable else "",
             platform=platform,
             user_text=user_text,
             assistant_text=assistant_text,
@@ -558,7 +586,12 @@ def register(ctx: Any) -> None:
             recent_context=recent_ctx,
         )
         if result.get("handled_as_feedback") and result.get("reply"):
-            _send_gateway(cid, str(result["reply"]), None)
+            target_cid = cid if routable else ""
+            if not target_cid:
+                last_ch = scheduler.repo.get_last_active_channel()
+                target_cid = last_ch.channel_id if last_ch else ""
+            if target_cid:
+                _send_gateway(target_cid, str(result["reply"]), None)
 
     def post_tool_call(**kwargs: Any) -> None:
         return None
@@ -572,13 +605,7 @@ def register(ctx: Any) -> None:
     # 3. Register omnichannel slash command (/living) and CLI subcommand (hermes living)
     def _handle_slash_command(args: str = "", **kw: Any) -> str:
         cid, platform = _resolve_channel(kw)
-        scheduler.repo.touch_channel(
-            ChannelActivity(
-                channel_id=cid,
-                platform=platform,
-                supports_buttons=platform in {"telegram", "discord", "slack"},
-            )
-        )
+        _touch_if_routable(cid, platform)
         if args.strip().lower() == "setup":
             def _run_setup_bg() -> None:
                 try:

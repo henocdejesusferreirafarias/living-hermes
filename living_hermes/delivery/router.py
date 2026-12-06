@@ -127,8 +127,9 @@ class OmnichannelRouter:
                         f"Responda \"pode fazer\" para executar ({approval.approval_id}), "
                         f"\"cancelar\" para recusar, ou \"já resolvi\"."
                     )
-            self.send_fn(ch.channel_id, body, buttons)
-            delivered_ids.append(ch.channel_id)
+            res = self.send_fn(ch.channel_id, body, buttons)
+            if res is not False:
+                delivered_ids.append(ch.channel_id)
 
         if delivered_ids:
             self.repo.increment_budget(date_key, notifications_sent=1)

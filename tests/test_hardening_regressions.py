@@ -31,6 +31,7 @@ from living_hermes.models import (
     PendingApproval,
     ProbeFieldMap,
     ProbeRecipe,
+    Signal,
 )
 from living_hermes.probes.compiler import ProbeCompiler
 from living_hermes.probes.runner import ProbeRunner
@@ -160,7 +161,15 @@ def test_shadow_mode_does_not_persist_armed_pending_approval(tmp_db: DatabaseMan
         )
 
     sched = _build_scheduler(tmp_db, repo, cfg, AskDecision(), investigator_with_action)
-    res = sched.ingest_conversation("telegram:1", "telegram", "Confere meu email urgente", now=now)
+    sig = Signal(
+        signal_id="sig-email-1",
+        source="gmail-inbox",
+        kind="email",
+        title="Email urgente do cliente",
+        summary="Precisa de resposta hoje",
+        created_at=now,
+    )
+    res = sched.process_signal(sig, now=now)
     assert res["policy_decision"] == "ask_approval"
     assert repo.list_pending_approvals(now=now) == []
 
@@ -486,16 +495,43 @@ def test_register_forwards_feedback_replies_and_uses_llm_investigator(tmp_path: 
     assert sent[0]["channel_id"] == "telegram:99"
     assert "autonomia" in sent[0]["text"].lower()
 
-    # Trigger post_llm_call with an urgent message -> fallback heuristic Gate1 + real LLM System 2 synthesis
+    # Trigger post_llm_call with an urgent message -> tracks Open Loop without double-notifying on the same chat turn
     ctx.hooks["post_llm_call"][0](
         channel_id="telegram:99",
         platform="telegram",
-        user_message="Urgente: saiu algo sobre o edital DETRAN?",
-        assistant_message="",
+        user_message="Urgente: estou aguardando o edital DETRAN sair",
+        assistant_message="Vou ficar de olho.",
     )
-    assert len(sent) == 2
-    assert "Síntese real do System 2 via LLM." in sent[1]["text"]
-    assert "Data da prova ainda não confirmada." in sent[1]["text"]
+    assert len(sent) == 1
+    assert "DETRAN" in ctx.commands["living"]("loops")
+
+    # Internal platforms (curator/cron/subagent) and bare timestamp session_ids must not pollute channel_activity
+    ctx.hooks["post_llm_call"][0](
+        session_id="20261202_170107_d33565bc",
+        platform="whatsapp",
+        user_message="Mensagem com session_id interno",
+        assistant_message="Ok.",
+    )
+    ctx.hooks["post_llm_call"][0](
+        session_id="20261206_192128_819313",
+        platform="curator",
+        user_message="Internal curator prompt",
+        assistant_message="Curated.",
+    )
+    status_out = ctx.commands["living"]("status")
+    assert "telegram:99" in status_out
+    assert "20261202_170107_d33565bc" not in status_out
+    assert "20261206_192128_819313" not in status_out
+
+
+def test_router_does_not_count_failed_gateway_delivery(tmp_db: DatabaseManager, repo: StorageRepository):
+    cfg = LivingHermesConfig(mode="live")
+    now = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc)
+    repo.touch_channel(ChannelActivity(channel_id="whatsapp:1", platform="whatsapp", last_seen_at=now))
+    router = OmnichannelRouter(cfg, repo, send_fn=lambda cid, txt, btns: False)
+    delivered = router.deliver(topic="Teste", text="Alerta", urgent=True, now=now)
+    assert delivered == []
+    assert repo.get_budget(now.strftime("%Y-%m-%d"))["notifications_sent"] == 0
 
 
 def test_background_scheduler_is_idempotent_and_stops_cleanly(tmp_db: DatabaseManager, repo: StorageRepository):

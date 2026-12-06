@@ -130,7 +130,12 @@ class LivingScheduler:
         except Exception:
             return current.hour
 
-    def process_signal(self, signal: Signal, now: datetime | None = None) -> dict[str, Any]:
+    def process_signal(
+        self,
+        signal: Signal,
+        now: datetime | None = None,
+        loops_only: bool = False,
+    ) -> dict[str, Any]:
         current = now or datetime.now(timezone.utc)
         date_key = current.strftime("%Y-%m-%d")
 
@@ -159,6 +164,13 @@ class LivingScheduler:
             active_loop = matched_loops[0] if matched_loops else None
             if g1.creates_or_updates_loop:
                 active_loop = self.loops.create_or_update_from_signal(signal, g1, now=current)
+
+        if loops_only:
+            return {
+                "signal_id": signal.signal_id,
+                "status": "loop_tracked" if g1.creates_or_updates_loop else g1.urgency,
+                "loop_id": active_loop.loop_id if active_loop else None,
+            }
 
         if not g1.worth_investigating or g1.urgency in {"ignore", "defer"}:
             if is_due_loop and active_loop is not None:
@@ -257,14 +269,15 @@ class LivingScheduler:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         current = now or datetime.now(timezone.utc)
-        self.repo.touch_channel(
-            ChannelActivity(
-                channel_id=channel_id,
-                platform=platform,
-                last_seen_at=current,
-                supports_buttons=supports_buttons,
+        if channel_id:
+            self.repo.touch_channel(
+                ChannelActivity(
+                    channel_id=channel_id,
+                    platform=platform,
+                    last_seen_at=current,
+                    supports_buttons=supports_buttons,
+                )
             )
-        )
         fb_reply = self.feedback.handle_user_message(channel_id, platform, user_text, now=current)
         if fb_reply is not None:
             return {"handled_as_feedback": True, "reply": fb_reply}
@@ -277,7 +290,7 @@ class LivingScheduler:
             recent_context=recent_context,
             now=current,
         )
-        result = self.process_signal(sig, now=current)
+        result = self.process_signal(sig, now=current, loops_only=True)
         return {"handled_as_feedback": False, **result}
 
     def run_tick(
