@@ -491,7 +491,12 @@ def register(ctx: Any) -> None:
             )
         )
         user_text = str(kwargs.get("user_message") or kwargs.get("prompt") or "").strip()
-        assistant_text = str(kwargs.get("response") or kwargs.get("assistant_message") or "").strip()
+        assistant_text = str(
+            kwargs.get("assistant_response")
+            or kwargs.get("response")
+            or kwargs.get("assistant_message")
+            or ""
+        ).strip()
         if not user_text or user_text.startswith("[Living Hermes"):
             return
         result = scheduler.ingest_conversation(
