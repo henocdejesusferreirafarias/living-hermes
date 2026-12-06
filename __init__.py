@@ -31,6 +31,28 @@ from living_hermes.storage.repositories import StorageRepository
 
 def _load_config(ctx: Any) -> LivingHermesConfig:
     raw = getattr(ctx, "config", None)
+    if not isinstance(raw, dict):
+        get_cfg = getattr(ctx, "get_config", None)
+        if callable(get_cfg):
+            extracted: dict[str, Any] = {}
+            for key in (
+                "mode",
+                "paused",
+                "tick_interval_seconds",
+                "capability_scan_interval_seconds",
+                "timezone",
+                "routing_strategy",
+                "jev_max_state_chars",
+                "whitelisted_probe_tools",
+                "jev",
+                "budgets",
+                "autonomy",
+                "delivery",
+            ):
+                val = get_cfg(key, None)
+                if val is not None:
+                    extracted[key] = val
+            raw = extracted if extracted else None
     if isinstance(raw, dict):
         normalized = dict(raw)
         if "timezone" in normalized or "routing_strategy" in normalized:
@@ -50,20 +72,39 @@ def _load_config(ctx: Any) -> LivingHermesConfig:
 
 def _discover_hermes_tools(ctx: Any) -> list[ToolDescriptor]:
     getter = getattr(ctx, "list_tools", None)
-    if not callable(getter):
-        return []
-    descriptors: list[ToolDescriptor] = []
-    for item in getter() or []:
-        if isinstance(item, dict):
+    if callable(getter):
+        descriptors: list[ToolDescriptor] = []
+        for item in getter() or []:
+            if isinstance(item, dict):
+                descriptors.append(
+                    ToolDescriptor(
+                        name=str(item.get("name", "")),
+                        toolset=str(item.get("toolset", "default")),
+                        description=str(item.get("description", "")),
+                        parameters=dict(item.get("parameters", {})),
+                    )
+                )
+        return [d for d in descriptors if d.name]
+
+    # Live Hermes runtime fallback: query official tools.registry.registry
+    try:
+        from tools.registry import registry  # type: ignore[import-not-found]
+
+        tool_map = registry.get_tool_to_toolset_map() or {}
+        descriptors = []
+        for name, toolset in tool_map.items():
+            schema = registry.get_schema(name) or {}
             descriptors.append(
                 ToolDescriptor(
-                    name=str(item.get("name", "")),
-                    toolset=str(item.get("toolset", "default")),
-                    description=str(item.get("description", "")),
-                    parameters=dict(item.get("parameters", {})),
+                    name=str(name),
+                    toolset=str(toolset or "default"),
+                    description=str(schema.get("description", "")),
+                    parameters=dict(schema.get("parameters", {})) if isinstance(schema.get("parameters"), dict) else {},
                 )
             )
-    return [d for d in descriptors if d.name]
+        return descriptors
+    except Exception:
+        return []
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
@@ -90,24 +131,74 @@ def register(ctx: Any) -> None:
         invoker = getattr(ctx, "invoke_tool", None)
         if callable(invoker):
             return invoker(tool_name, args)
-        raise RuntimeError(f"Hermes runtime did not expose invoke_tool for '{tool_name}'.")
+        dispatcher = getattr(ctx, "dispatch_tool", None)
+        if callable(dispatcher):
+            raw = dispatcher(tool_name, args)
+            if isinstance(raw, str):
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    return {"raw": raw}
+            return raw
+        raise RuntimeError(f"Hermes runtime did not expose invoke_tool or dispatch_tool for '{tool_name}'.")
+
+    def _has_llm() -> bool:
+        if callable(getattr(ctx, "llm_complete", None)):
+            return True
+        llm_facade = getattr(ctx, "llm", None)
+        return llm_facade is not None and callable(getattr(llm_facade, "complete", None))
 
     def _llm_complete(prompt: str) -> str:
         fn = getattr(ctx, "llm_complete", None)
         if callable(fn):
             return str(fn(prompt))
+        llm_facade = getattr(ctx, "llm", None)
+        if llm_facade is not None and callable(getattr(llm_facade, "complete", None)):
+            res = llm_facade.complete(
+                [{"role": "user", "content": prompt}],
+                purpose="living-hermes",
+            )
+            return str(getattr(res, "text", res))
         return "{}"
 
     def _read_memory(query: str) -> str:
         reader = getattr(ctx, "read_memory", None)
         if callable(reader):
             return str(reader(query) or "")
+        dispatcher = getattr(ctx, "dispatch_tool", None)
+        if callable(dispatcher):
+            for mem_tool, mem_args in (
+                ("holographic_search", {"query": query}),
+                ("memory_search", {"query": query}),
+                ("memory", {"action": "search", "query": query}),
+            ):
+                try:
+                    raw = dispatcher(mem_tool, mem_args)
+                    if raw and "unknown tool" not in str(raw).lower() and "not found" not in str(raw).lower():
+                        return str(raw)
+                except Exception:
+                    continue
         return ""
 
     def _send_gateway(channel_id: str, text: str, buttons: list[dict[str, str]] | None = None) -> None:
         sender = getattr(ctx, "send_message", None)
         if callable(sender):
             sender(channel_id=channel_id, text=text, buttons=buttons)
+            return
+        injector = getattr(ctx, "inject_message", None)
+        if callable(injector):
+            try:
+                if channel_id and channel_id != "cli":
+                    if injector(text, role="assistant", session_key=channel_id):
+                        return
+            except Exception:
+                pass
+        poster = getattr(ctx, "post_message", None)
+        if callable(poster):
+            try:
+                poster(text)
+            except Exception:
+                pass
 
     def _default_agent_step(payload: dict[str, Any]) -> InvestigationResult:
         sig = payload["signal"]
@@ -125,8 +216,7 @@ def register(ctx: Any) -> None:
             steps_taken=1,
         )
 
-        llm_fn = getattr(ctx, "llm_complete", None)
-        if not callable(llm_fn):
+        if not _has_llm():
             return fallback_result
 
         prompt_context = {
@@ -163,7 +253,7 @@ def register(ctx: Any) -> None:
         )
 
         try:
-            raw = str(llm_fn(prompt))
+            raw = _llm_complete(prompt)
             parsed = _extract_json_object(raw)
             if not parsed or not parsed.get("summary"):
                 return fallback_result
@@ -218,7 +308,7 @@ def register(ctx: Any) -> None:
     packer = ContextPacker(config.jev.max_state_chars)
     decision_engine = ResilientDecisionEngine(
         primary=JevDecisionEngine(config.jev),
-        fallback=FallbackDecisionEngine(_llm_complete if callable(getattr(ctx, "llm_complete", None)) else None),
+        fallback=FallbackDecisionEngine(_llm_complete if _has_llm() else None),
         failure_threshold=config.jev.circuit_breaker_threshold,
         cooldown_seconds=config.jev.circuit_breaker_cooldown_seconds,
     )
@@ -254,10 +344,27 @@ def register(ctx: Any) -> None:
         handler=commands.handle_tool_autonomy,
     )
 
+    def _resolve_channel(kwargs: dict[str, Any]) -> tuple[str, str]:
+        surface_fn = getattr(ctx, "session_surface", None)
+        surface = ""
+        if callable(surface_fn):
+            try:
+                surface = str(surface_fn() or "")
+            except Exception:
+                surface = ""
+        cid = str(
+            kwargs.get("channel_id")
+            or kwargs.get("session_key")
+            or kwargs.get("session_id")
+            or surface
+            or "cli"
+        )
+        platform = str(kwargs.get("platform") or kwargs.get("source") or surface or cid.split(":")[0])
+        return cid, platform
+
     # 2. Register official Hermes hooks (must match plugin.yaml provides_hooks)
     def on_session_start(**kwargs: Any) -> None:
-        cid = str(kwargs.get("channel_id") or kwargs.get("session_id") or "cli")
-        platform = str(kwargs.get("platform") or cid.split(":")[0])
+        cid, platform = _resolve_channel(kwargs)
         scheduler.repo.touch_channel(
             ChannelActivity(
                 channel_id=cid,
@@ -275,12 +382,18 @@ def register(ctx: Any) -> None:
         return None
 
     def post_llm_call(**kwargs: Any) -> None:
+        cid, platform = _resolve_channel(kwargs)
+        scheduler.repo.touch_channel(
+            ChannelActivity(
+                channel_id=cid,
+                platform=platform,
+                supports_buttons=platform in {"telegram", "discord", "slack"},
+            )
+        )
         user_text = str(kwargs.get("user_message") or kwargs.get("prompt") or "").strip()
         assistant_text = str(kwargs.get("response") or kwargs.get("assistant_message") or "").strip()
         if not user_text:
             return
-        cid = str(kwargs.get("channel_id") or kwargs.get("session_id") or "cli")
-        platform = str(kwargs.get("platform") or cid.split(":")[0])
         result = scheduler.ingest_conversation(
             channel_id=cid,
             platform=platform,
@@ -301,9 +414,23 @@ def register(ctx: Any) -> None:
     ctx.register_hook("post_tool_call", post_tool_call)
 
     # 3. Register omnichannel slash command (/living) and CLI subcommand (hermes living)
+    def _handle_slash_command(args: str = "", **kw: Any) -> str:
+        cid, platform = _resolve_channel(kw)
+        scheduler.repo.touch_channel(
+            ChannelActivity(
+                channel_id=cid,
+                platform=platform,
+                supports_buttons=platform in {"telegram", "discord", "slack"},
+            )
+        )
+        if args.strip().lower() == "setup":
+            result = scheduler.run_tick(_discover_hermes_tools(ctx))
+            return json.dumps(result, indent=2, ensure_ascii=False)
+        return commands.handle_slash(args)
+
     ctx.register_command(
         name="living",
-        handler=lambda args="", **kw: commands.handle_slash(args),
+        handler=_handle_slash_command,
         description="Manage Living Hermes proactivity, loops, probes, shadow mode, and autonomy.",
     )
 
@@ -328,8 +455,14 @@ def register(ctx: Any) -> None:
         handler_fn=_handle_cli,
     )
 
-    # 4. Lazily start background scheduler only in gateway/daemon mode
-    if getattr(ctx, "start_background", False) or getattr(ctx, "is_gateway", False):
+    # 4. Lazily start background scheduler in gateway/daemon mode
+    mgr = getattr(ctx, "_manager", None)
+    is_live_gateway = bool(
+        getattr(ctx, "start_background", False)
+        or getattr(ctx, "is_gateway", False)
+        or getattr(mgr, "has_gateway_message_injector", False)
+    )
+    if is_live_gateway:
         scheduler.start_background(lambda: _discover_hermes_tools(ctx))
 
     def _shutdown() -> None:
@@ -342,4 +475,11 @@ def register(ctx: Any) -> None:
         except Exception:
             pass
 
-    atexit.register(_shutdown)
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        try:
+            on_unload(_shutdown)
+        except Exception:
+            atexit.register(_shutdown)
+    else:
+        atexit.register(_shutdown)
