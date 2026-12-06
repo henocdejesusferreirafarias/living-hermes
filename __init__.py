@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -238,7 +239,10 @@ def register(ctx: Any) -> None:
             res = llm_facade.complete(
                 [{"role": "user", "content": prompt}],
                 purpose="living-hermes",
+                timeout=60.0,
             )
+            if isinstance(res, dict) and "text" in res:
+                return str(res["text"])
             return str(getattr(res, "text", res))
         return "{}"
 
@@ -639,7 +643,19 @@ def register(ctx: Any) -> None:
         if args.strip().lower() == "setup":
             def _run_setup_bg() -> None:
                 try:
-                    res = scheduler.run_tick(_discover_hermes_tools(ctx), force_rescan=True)
+                    tools_now = _discover_hermes_tools(ctx)
+                    res = scheduler.run_tick(tools_now, force_rescan=True)
+                    if res.get("skipped") == "lease_held":
+                        time.sleep(5.0)
+                        res = scheduler.run_tick(tools_now, force_rescan=True)
+                    if res.get("skipped"):
+                        _send_gateway(
+                            cid,
+                            f"Setup adiado porque outro ciclo já estava rodando ({res.get('skipped')}). "
+                            "Tente novamente em alguns segundos.",
+                            None,
+                        )
+                        return
                     probes = res.get("compiled_probes", [])
                     swept = res.get("memory_swept_loops", [])
                     msg = (

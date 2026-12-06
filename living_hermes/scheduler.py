@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 import threading
 from typing import Any, Callable
@@ -27,6 +28,9 @@ from living_hermes.probes.runner import ProbeRunner
 from living_hermes.signals.bus import SignalBus
 from living_hermes.storage.db import DatabaseManager
 from living_hermes.storage.repositories import StorageRepository
+
+
+logger = logging.getLogger("living_hermes.scheduler")
 
 
 class LivingScheduler:
@@ -355,7 +359,8 @@ class LivingScheduler:
                 try:
                     swept = self.memory_sweeper.sweep(now=current, force=force_rescan)
                     swept_loops = [lp.topic for lp in swept]
-                except Exception:
+                except Exception as exc:
+                    logger.warning("MemorySweeper tick error: %s", exc)
                     swept_loops = []
 
             tools_by_name = {t.name: t for t in tools}

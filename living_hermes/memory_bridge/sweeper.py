@@ -3,12 +3,15 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import re
 from typing import Any, Callable
 
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.models import Gate1Decision, OpenLoop, Signal
 from living_hermes.storage.repositories import StorageRepository
+
+logger = logging.getLogger("living_hermes.memory_sweeper")
 
 CorpusFn = Callable[[], str]
 LLMCompleteFn = Callable[[str], str]
@@ -84,10 +87,12 @@ class MemorySweeper:
 
         try:
             corpus = (self.corpus_fn() or "").strip()
-        except Exception:
+        except Exception as exc:
+            logger.warning("MemorySweeper corpus_fn failed: %s", exc)
             return []
 
         if not corpus:
+            logger.info("MemorySweeper skipped: empty memory corpus")
             return []
 
         corpus_hash = hashlib.sha256(corpus.encode("utf-8")).hexdigest()
@@ -127,7 +132,17 @@ class MemorySweeper:
 
         try:
             raw = self.llm_complete_fn(prompt)
-        except Exception:
+        except Exception as exc:
+            logger.warning("MemorySweeper LLM call failed: %s", exc)
+            self._save_state(
+                {
+                    "last_hash": state.get("last_hash"),
+                    "last_sweep_at": state.get("last_sweep_at"),
+                    "last_error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    "last_error_at": current.isoformat(),
+                },
+                current,
+            )
             return []
 
         parsed = _extract_json_payload(raw)
