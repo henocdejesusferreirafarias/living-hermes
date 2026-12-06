@@ -78,12 +78,17 @@ def test_composio_discovery_multi_account_active_only_and_readonly_filter():
     assert all(t.toolset.startswith("composio:gmail:") for t in tools)
 
 
-def test_execute_composio_tool_enforces_readonly_and_uses_safe_argv():
+def test_execute_composio_tool_enforces_readonly_and_uses_safe_argv(tmp_path):
     seen_argv: list[list[str]] = []
+    out_file = tmp_path / "gmail_out.json"
+    out_file.write_text(
+        json.dumps({"successful": True, "data": {"messages": [{"messageId": "1", "subject": "Hello"}]}}),
+        encoding="utf-8",
+    )
 
     def fake_runner(argv: list[str], timeout: float = 30.0):
         seen_argv.append(argv)
-        return {"data": {"messages": [{"id": "1", "subject": "Hello"}]}}
+        return {"successful": True, "storedInFile": True, "outputFilePath": str(out_file)}
 
     assert parse_composio_tool_name("composio::gmail::ca_1::GMAIL_FETCH_EMAILS") == ("gmail", "ca_1", "GMAIL_FETCH_EMAILS")
     assert is_composio_tool_readonly("GMAIL_SEND_EMAIL") is False
@@ -94,7 +99,7 @@ def test_execute_composio_tool_enforces_readonly_and_uses_safe_argv():
         runner_fn=fake_runner,
         composio_bin="/bin/composio",
     )
-    assert res["data"]["messages"][0]["id"] == "1"
+    assert res["data"]["messages"][0]["messageId"] == "1"
     assert seen_argv[0][:5] == ["/bin/composio", "execute", "GMAIL_FETCH_EMAILS", "--account", "ca_1"]
 
     with pytest.raises(PermissionError):
@@ -104,6 +109,15 @@ def test_execute_composio_tool_enforces_readonly_and_uses_safe_argv():
             runner_fn=fake_runner,
             composio_bin="/bin/composio",
         )
+
+
+def test_stream_selector_excludes_by_thread_id_single_record_tools():
+    tools = [
+        ToolDescriptor(name="composio::gmail::ca_1::GMAIL_FETCH_EMAILS", toolset="composio:gmail:a", description="Fetch emails"),
+        ToolDescriptor(name="composio::gmail::ca_1::GMAIL_FETCH_MESSAGE_BY_THREAD_ID", toolset="composio:gmail:a", description="Fetch by thread id"),
+    ]
+    picked = StreamToolSelector(None, max_per_source=2).select(tools)
+    assert [t.name for t in picked] == ["composio::gmail::ca_1::GMAIL_FETCH_EMAILS"]
 
 
 def test_probe_compiler_refines_from_live_json_sample_on_first_mismatch(repo: StorageRepository):

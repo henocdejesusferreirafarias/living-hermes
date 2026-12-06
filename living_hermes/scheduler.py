@@ -293,12 +293,16 @@ class LivingScheduler:
                     whitelisted=set(self.config.whitelisted_probe_tools),
                 )
             compiled: list[str] = []
+            compile_errors: dict[str, str] = {}
             for candidate in candidates[: self.max_compiles_per_tick]:
                 try:
                     rec = self.compiler.compile_for_tool(candidate)
                     if rec is not None:
                         compiled.append(rec.probe_id)
-                except Exception:
+                    else:
+                        compile_errors[candidate.name] = "dry_run_validation_failed"
+                except Exception as exc:
+                    compile_errors[candidate.name] = str(exc)[:200]
                     continue
 
             tools_by_name = {t.name: t for t in tools}
@@ -306,12 +310,15 @@ class LivingScheduler:
             due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in self.loops.get_due_loops(now=current)]
 
             outcomes = [self.process_signal(sig, now=current) for sig in [*probe_signals, *due_signals]]
-            return {
+            result: dict[str, Any] = {
                 "capabilities_changed": diff.changed,
                 "compiled_probes": compiled,
                 "paused_probes": diff.paused_probes,
                 "signals_processed": len(outcomes),
                 "outcomes": outcomes,
             }
+            if compile_errors:
+                result["compile_errors"] = compile_errors
+            return result
         finally:
             self.db.release_lease(lease_owner)

@@ -132,8 +132,8 @@ def is_single_item_or_metadata_tool(tool: ToolDescriptor) -> bool:
     snake = re.sub(r"[^a-z0-9]+", "_", snake)
     if any(pat in snake for pat in _NON_FEED_PATTERNS):
         return True
-    # Single-record fetchers typically end in _one, _by_id, or require a specific message_id/event_id
-    if snake.endswith("_one") or snake.endswith("_by_id"):
+    # Single-record fetchers typically end in _one, _by_id, or _by_<entity>_id
+    if snake.endswith("_one") or snake.endswith("_by_id") or re.search(r"_by_[a-z_]*id\b", snake):
         return True
     required = tool.parameters.get("required", []) if isinstance(tool.parameters, dict) else []
     if isinstance(required, list):

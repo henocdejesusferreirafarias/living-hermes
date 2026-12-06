@@ -179,4 +179,15 @@ def execute_composio_tool(
     if args:
         argv.extend(["-d", json.dumps(args, ensure_ascii=False)])
     exec_json = runner_fn or _run_json_cmd
-    return exec_json(argv, timeout=30.0)
+    res = exec_json(argv, timeout=30.0)
+    if isinstance(res, dict):
+        if res.get("successful") is False:
+            raise RuntimeError(str(res.get("error") or f"Composio tool {slug} failed"))
+        if res.get("storedInFile") and res.get("outputFilePath"):
+            out_path = Path(str(res["outputFilePath"]))
+            if out_path.exists():
+                loaded = json.loads(out_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("successful") is False:
+                    raise RuntimeError(str(loaded.get("error") or f"Composio tool {slug} failed"))
+                return loaded
+    return res
