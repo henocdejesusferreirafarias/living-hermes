@@ -44,6 +44,28 @@ def test_jev_engine_parses_choice_score_and_noul_probabilities():
     assert g1.worth_investigating is True
     assert g1.urgency == "investigate_now"
     assert g1.engine_used == "jev"
+
+
+def test_jev_engine_parses_live_typesafe_v1_systemone_response_format():
+    live_resp = {
+        "model": "jev-1.14.0",
+        "answers": {
+            "creates_or_updates_loop": {"type": "noul", "noul": 0.88},
+            "loop_kind": {"type": "choice", "choice": "deadline", "confidence": 0.72, "probabilities": {"deadline": 0.81}},
+            "worth_investigating": {"type": "noul", "noul": 0.94},
+            "relevance": {"type": "score", "score": 3.26, "confidence": 0.75, "legend": {"0": "a", "1": "b", "2": "c", "3": "d", "4": "e"}},
+            "urgency": {"type": "choice", "choice": "urgent_interrupt", "confidence": 0.37, "probabilities": {"urgent_interrupt": 0.53}},
+        },
+    }
+    engine = JevDecisionEngine(LivingHermesConfig().jev, client_factory=lambda: FakeJevClient(live_resp))
+    g1 = engine.evaluate_gate1({"signal": {"title": "Supabase project going to be paused"}})
+    assert g1.creates_or_updates_loop is True
+    assert g1.loop_kind == "deadline"
+    assert g1.worth_investigating is True
+    assert g1.urgency == "urgent_interrupt"
+    assert abs(g1.relevance - 0.815) < 0.01
+    assert g1.raw_probabilities["worth"] == 0.94
+    assert g1.raw_probabilities["urgency"] == 0.53
     assert fake.entered and fake.exited
 
 
