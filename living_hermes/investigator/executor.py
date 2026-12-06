@@ -32,7 +32,7 @@ class ActionExecutor:
         current = now or datetime.now(timezone.utc)
         audit_id = f"aud-{uuid.uuid4().hex[:10]}"
 
-        if self.config.mode == "shadow":
+        if self.config.mode != "live":
             rec = AuditRecord(
                 audit_id=audit_id,
                 approval_id=approval_id,

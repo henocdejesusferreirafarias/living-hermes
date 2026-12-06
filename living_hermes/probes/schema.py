@@ -1,10 +1,9 @@
 # living_hermes/probes/schema.py
 from __future__ import annotations
 
-import re
 from typing import Any
 
-from living_hermes.capability_watcher.watcher import WRITE_VERBS
+from living_hermes.capability_watcher.watcher import WRITE_VERBS, _tokenize_name
 from living_hermes.models import ProbeRecipe
 
 
@@ -15,7 +14,7 @@ class UnsafeProbeError(ValueError):
 def validate_probe_recipe(recipe: ProbeRecipe, allowed_tools: set[str] | None = None) -> ProbeRecipe:
     if allowed_tools is not None and recipe.tool_name not in allowed_tools:
         raise UnsafeProbeError(f"Tool '{recipe.tool_name}' is not in allowed read-only tools.")
-    tokens = {t.lower() for t in re.split(r"[^a-zA-Z0-9]+", recipe.tool_name) if t}
+    tokens = _tokenize_name(recipe.tool_name)
     if tokens & WRITE_VERBS and (allowed_tools is None or recipe.tool_name not in allowed_tools):
         raise UnsafeProbeError(f"Tool '{recipe.tool_name}' appears to have write/destructive semantics.")
     if not recipe.field_map.id or not recipe.field_map.title:

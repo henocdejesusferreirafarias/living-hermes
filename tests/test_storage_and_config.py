@@ -1,17 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path
 
 from living_hermes.config import LivingHermesConfig
 from living_hermes.models import (
     AuditRecord,
     ChannelActivity,
     OpenLoop,
-    PendingApproval,
     PreferenceRule,
-    ProbeRecipe,
-    Signal,
 )
 from living_hermes.storage.db import DatabaseManager
 from living_hermes.storage.repositories import StorageRepository
@@ -54,6 +50,7 @@ def test_sqlite_schema_and_wal_mode(tmp_db: DatabaseManager):
         "scheduler_leases",
         "shadow_events",
         "memory_cache",
+        "runtime_settings",
     }
     assert expected.issubset(tables)
 

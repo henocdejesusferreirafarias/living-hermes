@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime, timedelta, timezone
+import os
+import threading
+from typing import Any, Callable
 import uuid
+from zoneinfo import ZoneInfo
 
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.config import LivingHermesConfig
@@ -16,7 +19,7 @@ from living_hermes.investigator.formatter import render_dots_message
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
-from living_hermes.models import ChannelActivity, PendingApproval, Signal
+from living_hermes.models import ChannelActivity, OpenLoop, PendingApproval, Signal
 from living_hermes.probes.compiler import ProbeCompiler
 from living_hermes.probes.runner import ProbeRunner
 from living_hermes.signals.bus import SignalBus
@@ -62,12 +65,69 @@ class LivingScheduler:
         self.executor = executor
         self.router = router
         self.feedback = feedback
+        self.owner_id = f"living-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        self._stop_event = threading.Event()
+        self._bg_lock = threading.Lock()
+        self._bg_thread: threading.Thread | None = None
+
+    def start_background(self, tools_provider_fn: Callable[[], list[ToolDescriptor]]) -> bool:
+        """Start an idempotent background daemon loop ticking every tick_interval_seconds."""
+        with self._bg_lock:
+            if self._bg_thread is not None and self._bg_thread.is_alive():
+                return False
+            self._stop_event.clear()
+
+            def _worker() -> None:
+                while not self._stop_event.is_set():
+                    try:
+                        self.run_tick(tools_provider_fn(), owner=self.owner_id)
+                    except Exception:
+                        pass
+                    self._stop_event.wait(timeout=self.config.tick_interval_seconds)
+
+            self._bg_thread = threading.Thread(
+                target=_worker,
+                name=f"living-hermes-{self.owner_id}",
+                daemon=True,
+            )
+            self._bg_thread.start()
+            return True
+
+    def stop_background(self, timeout: float = 5.0) -> None:
+        with self._bg_lock:
+            self._stop_event.set()
+            thread = self._bg_thread
+            self._bg_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def _advance_due_loop(
+        self,
+        loop: OpenLoop,
+        current: datetime,
+        next_check_at: datetime | None = None,
+    ) -> None:
+        loop.check_count += 1
+        loop.next_check_at = next_check_at if next_check_at is not None else (current + timedelta(hours=24))
+        loop.updated_at = current
+        self.repo.upsert_loop(loop)
+
+    def _local_hour(self, current: datetime) -> int:
+        try:
+            return current.astimezone(ZoneInfo(self.config.delivery.timezone)).hour
+        except Exception:
+            return current.hour
 
     def process_signal(self, signal: Signal, now: datetime | None = None) -> dict[str, Any]:
         current = now or datetime.now(timezone.utc)
         date_key = current.strftime("%Y-%m-%d")
 
+        is_due_loop = signal.kind == "loop_due" and bool(signal.metadata.get("loop_id"))
+        due_loop = self.repo.get_loop(str(signal.metadata["loop_id"])) if is_due_loop else None
+
         if self.repo.get_budget(date_key)["jev_calls"] >= self.config.budgets.max_jev_calls_per_day:
+            if due_loop is not None:
+                self._advance_due_loop(due_loop, current)
             return {"signal_id": signal.signal_id, "status": "jev_budget_exhausted"}
 
         matched_loops = self.loops.match_top_k(signal, k=5, now=current)
@@ -80,11 +140,17 @@ class LivingScheduler:
         g1 = self.decision_engine.evaluate_gate1(g1_state)
         self.repo.save_signal(signal, gate1=g1, status=g1.urgency)
 
-        active_loop = matched_loops[0] if matched_loops else None
-        if g1.creates_or_updates_loop:
-            active_loop = self.loops.create_or_update_from_signal(signal, g1, now=current)
+        active_loop: OpenLoop | None
+        if is_due_loop:
+            active_loop = due_loop
+        else:
+            active_loop = matched_loops[0] if matched_loops else None
+            if g1.creates_or_updates_loop:
+                active_loop = self.loops.create_or_update_from_signal(signal, g1, now=current)
 
         if not g1.worth_investigating or g1.urgency in {"ignore", "defer"}:
+            if is_due_loop and active_loop is not None:
+                self._advance_due_loop(active_loop, current)
             return {
                 "signal_id": signal.signal_id,
                 "status": g1.urgency,
@@ -95,9 +161,13 @@ class LivingScheduler:
         urgent = g1.urgency == "urgent_interrupt"
         finding = self.investigator.investigate(signal, matched_loops, urgent=urgent, now=current)
         if finding is None:
+            if is_due_loop and active_loop is not None:
+                self._advance_due_loop(active_loop, current)
             return {"signal_id": signal.signal_id, "status": "investigation_budget_exhausted"}
 
-        if finding.next_check_at is not None and active_loop is not None:
+        if is_due_loop and active_loop is not None:
+            self._advance_due_loop(active_loop, current, next_check_at=finding.next_check_at)
+        elif finding.next_check_at is not None and active_loop is not None:
             self.loops.snooze_loop(active_loop.loop_id, until=finding.next_check_at, now=current)
 
         # Layer 1 — Gate 2 (Policy & Delivery)
@@ -109,7 +179,7 @@ class LivingScheduler:
         g2_state = self.packer.pack_gate2(
             finding=finding,
             delivery_ctx={
-                "local_hour": current.hour,
+                "local_hour": self._local_hour(current),
                 "in_quiet_hours": self.router.is_quiet_hours(current),
                 "sent_today": usage["notifications_sent"],
                 "daily_cap": self.config.budgets.max_notifications_per_day,
@@ -141,7 +211,8 @@ class LivingScheduler:
                 channel_id=target_channels[0].channel_id if target_channels else "cli",
                 created_at=current,
             )
-            self.repo.save_approval(pending_approval)
+            if self.config.mode == "live":
+                self.repo.save_approval(pending_approval)
 
         delivered: list[str] = []
         if g2.should_notify_now or pending_approval is not None or urgent:
@@ -193,21 +264,30 @@ class LivingScheduler:
         self,
         tools: list[ToolDescriptor],
         now: datetime | None = None,
-        owner: str = "living-scheduler",
+        owner: str | None = None,
     ) -> dict[str, Any]:
+        self.config.apply_runtime_settings(self.repo.list_runtime_settings())
         if self.config.paused:
             return {"skipped": "paused"}
         current = now or datetime.now(timezone.utc)
-        if not self.db.acquire_lease(owner, ttl_seconds=self.config.tick_interval_seconds, now=current):
+        lease_owner = owner or self.owner_id
+        lease_ttl = max(
+            self.config.tick_interval_seconds,
+            int(self.config.budgets.investigation_timeout_seconds) + 30,
+        )
+        if not self.db.acquire_lease(lease_owner, ttl_seconds=lease_ttl, now=current):
             return {"skipped": "lease_held"}
 
         try:
             diff = self.watcher.scan(tools)
             compiled: list[str] = []
             for candidate in diff.added_read_candidates:
-                rec = self.compiler.compile_for_tool(candidate)
-                if rec is not None:
-                    compiled.append(rec.probe_id)
+                try:
+                    rec = self.compiler.compile_for_tool(candidate)
+                    if rec is not None:
+                        compiled.append(rec.probe_id)
+                except Exception:
+                    continue
 
             tools_by_name = {t.name: t for t in tools}
             probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
@@ -222,4 +302,4 @@ class LivingScheduler:
                 "outcomes": outcomes,
             }
         finally:
-            self.db.release_lease(owner)
+            self.db.release_lease(lease_owner)

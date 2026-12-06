@@ -11,11 +11,15 @@ requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.7.0",
     "pyyaml>=6.0.1",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
 jev = ["typesafe-sdk>=0.1.0"]
 dev = ["pytest>=8.0.0"]
+
+[tool.setuptools.packages.find]
+include = ["living_hermes*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

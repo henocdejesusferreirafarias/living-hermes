@@ -30,7 +30,7 @@ def render_dots_message(
         paragraphs.append(" ".join(action_bits))
 
     if result.links:
-        link_str = " · ".join(f"{lk.get('label', 'Link')}: {lk.get('url', '')}" for lk in result.links if lk.get("url"))
+        link_str = " · ".join(f"{lk.get('label') or 'Link'}: {lk.get('url', '')}" for lk in result.links if lk.get("url"))
         if link_str:
             paragraphs.append(link_str)
 

@@ -35,7 +35,7 @@ class FallbackDecisionEngine:
         )
         if parsed:
             try:
-                return Gate1Decision(**parsed, engine_used="fallback_llm")
+                return Gate1Decision(**{**parsed, "engine_used": "fallback_llm"})
             except Exception:
                 pass
 
@@ -87,7 +87,7 @@ class FallbackDecisionEngine:
         )
         if parsed:
             try:
-                return Gate2Decision(**parsed, engine_used="fallback_llm")
+                return Gate2Decision(**{**parsed, "engine_used": "fallback_llm"})
             except Exception:
                 pass
 

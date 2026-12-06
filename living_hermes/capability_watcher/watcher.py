@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -41,7 +42,9 @@ class CapabilityDiff:
 
 
 def _tokenize_name(name: str) -> set[str]:
-    return {tok.lower() for tok in re.split(r"[^a-zA-Z0-9]+", name) if tok}
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    expanded = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", expanded)
+    return {tok.lower() for tok in re.split(r"[^a-zA-Z0-9]+", expanded) if tok}
 
 
 class CapabilityWatcher:
@@ -95,13 +98,16 @@ class CapabilityWatcher:
         existing_probes = self.repo.list_probes()
         existing_probe_tools = {p.tool_name for p in existing_probes}
 
+        now = datetime.now(timezone.utc)
         for probe in existing_probes:
             if probe.tool_name not in curr_names and probe.status == "active":
                 probe.status = "paused_missing_tool"
+                probe.updated_at = now
                 self.repo.upsert_probe(probe)
                 paused_probes.append(probe.probe_id)
             elif probe.tool_name in curr_names and probe.status == "paused_missing_tool":
                 probe.status = "active"
+                probe.updated_at = now
                 self.repo.upsert_probe(probe)
                 resumed_probes.append(probe.probe_id)
 

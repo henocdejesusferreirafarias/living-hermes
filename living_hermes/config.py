@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
-from pydantic import BaseModel, Field
+from typing import Any, Literal
+from pydantic import BaseModel, Field, ValidationError
 
 
 class AutonomyCategoryConfig(BaseModel):
@@ -67,3 +67,21 @@ class LivingHermesConfig(BaseModel):
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
     autonomy: AutonomyConfig = Field(default_factory=AutonomyConfig)
     delivery: DeliveryRoutingConfig = Field(default_factory=DeliveryRoutingConfig)
+
+    def apply_runtime_settings(self, settings: dict[str, Any]) -> None:
+        """Apply persisted runtime overrides (mode, paused, autonomy.categories) in place."""
+        mode = settings.get("mode")
+        if mode in {"shadow", "live"}:
+            self.mode = mode  # type: ignore[assignment]
+        paused = settings.get("paused")
+        if isinstance(paused, bool):
+            self.paused = paused
+        categories = settings.get("autonomy_categories")
+        if isinstance(categories, dict):
+            for cat_name, cat_val in categories.items():
+                if not isinstance(cat_name, str) or not isinstance(cat_val, dict):
+                    continue
+                try:
+                    self.autonomy.categories[cat_name] = AutonomyCategoryConfig.model_validate(cat_val)
+                except ValidationError:
+                    continue

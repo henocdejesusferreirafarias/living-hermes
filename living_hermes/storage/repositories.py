@@ -282,12 +282,26 @@ class StorageRepository:
             ).fetchone()
         return self._row_to_approval(row) if row else None
 
-    def list_pending_approvals(self) -> list[PendingApproval]:
+    def list_pending_approvals(self, now: datetime | None = None) -> list[PendingApproval]:
+        current = now or datetime.now(timezone.utc)
+        active: list[PendingApproval] = []
+        expired_ids: list[str] = []
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM pending_approvals WHERE status = 'pending' ORDER BY created_at DESC"
             ).fetchall()
-        return [self._row_to_approval(r) for r in rows]
+            for r in rows:
+                apr = self._row_to_approval(r)
+                if apr.expires_at is not None and apr.expires_at <= current:
+                    expired_ids.append(apr.approval_id)
+                else:
+                    active.append(apr)
+            if expired_ids:
+                conn.executemany(
+                    "UPDATE pending_approvals SET status = 'expired' WHERE approval_id = ?",
+                    [(aid,) for aid in expired_ids],
+                )
+        return active
 
     # --- Audit Log ---
     def append_audit(self, record: AuditRecord) -> None:
@@ -534,3 +548,33 @@ class StorageRepository:
                 """,
                 (cache_key, content_hash, card_text, ts),
             )
+
+    # --- Runtime Settings ---
+    def get_runtime_setting(self, key: str) -> Any | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM runtime_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["value_json"])
+
+    def set_runtime_setting(self, key: str, value: Any, now: datetime | None = None) -> None:
+        ts = (now or datetime.now(timezone.utc)).isoformat()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runtime_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), ts),
+            )
+
+    def list_runtime_settings(self) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT key, value_json FROM runtime_settings").fetchall()
+        return {r["key"]: json.loads(r["value_json"]) for r in rows}

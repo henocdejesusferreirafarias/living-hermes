@@ -142,6 +142,12 @@ CREATE TABLE IF NOT EXISTS memory_cache (
     card_text TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS runtime_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -207,26 +213,38 @@ class DatabaseManager:
     ) -> bool:
         current = now or datetime.now(timezone.utc)
         expires = current + timedelta(seconds=ttl_seconds)
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT owner, expires_at FROM scheduler_leases WHERE lease_name = ?",
-                (lease_name,),
-            ).fetchone()
-            if row is not None:
-                existing_exp = datetime.fromisoformat(row["expires_at"])
-                if row["owner"] != owner and existing_exp > current:
-                    return False
-            conn.execute(
-                """
-                INSERT INTO scheduler_leases (lease_name, owner, expires_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(lease_name) DO UPDATE SET
-                    owner = excluded.owner,
-                    expires_at = excluded.expires_at
-                """,
-                (lease_name, owner, expires.isoformat()),
-            )
-            return True
+        conn = self._open_connection()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT owner, expires_at FROM scheduler_leases WHERE lease_name = ?",
+                    (lease_name,),
+                ).fetchone()
+                if row is not None:
+                    existing_exp = datetime.fromisoformat(row["expires_at"])
+                    if row["owner"] != owner and existing_exp > current:
+                        conn.execute("ROLLBACK")
+                        return False
+                conn.execute(
+                    """
+                    INSERT INTO scheduler_leases (lease_name, owner, expires_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(lease_name) DO UPDATE SET
+                        owner = excluded.owner,
+                        expires_at = excluded.expires_at
+                    """,
+                    (lease_name, owner, expires.isoformat()),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
 
     def release_lease(self, owner: str, lease_name: str = "living_tick") -> None:
         with self.connect() as conn:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from typing import Any, Callable
 
@@ -7,15 +8,33 @@ from living_hermes.config import JevConfig
 from living_hermes.models import Gate1Decision, Gate2Decision
 
 
+def _coerce_prob(raw_prob: Any, fallback_val: Any) -> float:
+    if raw_prob is None:
+        return 1.0 if fallback_val else 0.0
+    try:
+        prob = float(raw_prob)
+    except (TypeError, ValueError):
+        prob = 1.0 if fallback_val else 0.0
+    return max(0.0, min(1.0, prob))
+
+
 def _extract_val_prob(entry: Any, default: Any) -> tuple[Any, float]:
     if isinstance(entry, dict):
-        val = entry.get("value", default)
-        prob = float(entry.get("probability", entry.get("confidence", 1.0 if val else 0.0)))
-        return val, max(0.0, min(1.0, prob))
+        val = entry.get("value")
+        if val is None:
+            val = default
+        raw_prob = entry.get("probability")
+        if raw_prob is None:
+            raw_prob = entry.get("confidence")
+        return val, _coerce_prob(raw_prob, val)
     if hasattr(entry, "value"):
         val = getattr(entry, "value")
-        prob = float(getattr(entry, "probability", getattr(entry, "confidence", 1.0 if val else 0.0)))
-        return val, max(0.0, min(1.0, prob))
+        if val is None:
+            val = default
+        raw_prob = getattr(entry, "probability", None)
+        if raw_prob is None:
+            raw_prob = getattr(entry, "confidence", None)
+        return val, _coerce_prob(raw_prob, val)
     if entry is None:
         return default, 0.0
     return entry, 1.0
@@ -50,6 +69,11 @@ class JevDecisionEngine:
         self._client_factory = client_factory or (lambda: _build_default_jev_client(config))
 
     def _query(self, state: dict[str, Any], questions: dict[str, Any]) -> dict[str, Any]:
+        payload_size = len(json.dumps(state, ensure_ascii=False))
+        if payload_size > self.config.max_state_chars:
+            raise ValueError(
+                f"Jev state payload ({payload_size} chars) exceeds max_state_chars ({self.config.max_state_chars})."
+            )
         client = self._client_factory()
         if hasattr(client, "__enter__"):
             with client as active:

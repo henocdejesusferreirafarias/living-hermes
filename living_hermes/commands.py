@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 import json
 from typing import Any
 
+from pydantic import ValidationError
+
 from living_hermes.config import AutonomyCategoryConfig, LivingHermesConfig
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.loops.manager import OpenLoopManager
@@ -24,7 +26,17 @@ class LivingCommands:
         self.loops = loops
         self.executor = executor
 
+    def _sync_runtime(self) -> None:
+        self.config.apply_runtime_settings(self.repo.list_runtime_settings())
+
+    def _persist_autonomy_category(self, category: str, cat_cfg: AutonomyCategoryConfig) -> None:
+        existing = self.repo.get_runtime_setting("autonomy_categories")
+        updated = dict(existing) if isinstance(existing, dict) else {}
+        updated[category] = cat_cfg.model_dump()
+        self.repo.set_runtime_setting("autonomy_categories", updated)
+
     def handle_slash(self, raw_args: str = "") -> str:
+        self._sync_runtime()
         parts = raw_args.strip().split()
         sub = parts[0].lower() if parts else "status"
 
@@ -72,24 +84,33 @@ class LivingCommands:
 
         if sub == "mode" and len(parts) >= 2 and parts[1] in {"shadow", "live"}:
             self.config.mode = parts[1]  # type: ignore[assignment]
+            self.repo.set_runtime_setting("mode", self.config.mode)
             return f"Living Hermes agora está em modo `{self.config.mode}`."
 
         if sub == "pause":
             self.config.paused = True
+            self.repo.set_runtime_setting("paused", True)
             return "Living Hermes pausado."
 
         if sub == "resume":
             self.config.paused = False
+            self.repo.set_runtime_setting("paused", False)
             return "Living Hermes retomado."
 
         if sub == "autonomy":
             if len(parts) >= 3:
                 cat = parts[1]
                 pol = parts[2]
-                if pol in {"auto", "ask", "deny"}:
+                if pol not in {"auto", "ask", "deny"}:
+                    return f"Política inválida `{pol}`. Use `auto`, `ask` ou `deny`."
+                try:
                     thresh = float(parts[3]) if len(parts) >= 4 else 0.90
-                    self.config.autonomy.categories[cat] = AutonomyCategoryConfig(policy=pol, min_confidence=thresh)
-                    return f"Autonomia atualizada: `{cat}` -> `{pol}` (min_confidence={thresh:.2f})."
+                    cat_cfg = AutonomyCategoryConfig(policy=pol, min_confidence=thresh)
+                except (ValueError, ValidationError):
+                    return "Valor de `min_confidence` inválido. Informe um número entre 0.0 e 1.0."
+                self.config.autonomy.categories[cat] = cat_cfg
+                self._persist_autonomy_category(cat, cat_cfg)
+                return f"Autonomia atualizada: `{cat}` -> `{pol}` (min_confidence={thresh:.2f})."
             lines = [
                 f"- {k}: {v.policy} (min_conf={v.min_confidence:.2f})"
                 for k, v in self.config.autonomy.categories.items()
@@ -100,12 +121,24 @@ class LivingCommands:
             apr = self.repo.get_approval(parts[1])
             if apr is None or apr.status != "pending":
                 return f"Aprovação `{parts[1]}` não encontrada ou já processada."
+            now = datetime.now(timezone.utc)
+            if apr.expires_at is not None and apr.expires_at <= now:
+                apr.status = "expired"
+                self.repo.save_approval(apr)
+                return f"Aprovação `{parts[1]}` expirou e não pode mais ser executada."
             apr.status = "approved"
             self.repo.save_approval(apr)
             audit = self.executor.execute(
-                ActionProposal(category=apr.category, tool_name=apr.tool_name, target=apr.tool_name, args=apr.args, summary=apr.summary),
+                ActionProposal(
+                    category=apr.category,
+                    tool_name=apr.tool_name,
+                    target=str(apr.args.get("target", apr.tool_name)),
+                    args=apr.args,
+                    summary=apr.summary,
+                ),
                 jev_confidence=apr.jev_confidence,
                 approval_id=apr.approval_id,
+                now=now,
             )
             return f"Aprovado e executado ({audit.audit_id}): {audit.result_summary}"
 
@@ -119,20 +152,30 @@ class LivingCommands:
 
         return "Uso: `/living <status|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|pause|resume>`"
 
-    def handle_tool_status(self, params: dict[str, Any], **kwargs: Any) -> str:
+    def handle_tool_status(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         return json.dumps({"status": self.handle_slash("status")})
 
-    def handle_tool_loops(self, params: dict[str, Any], **kwargs: Any) -> str:
-        action = params.get("action", "list")
-        if action == "resolve" and params.get("loop_id"):
-            ok = self.loops.resolve_loop(params["loop_id"])
+    def handle_tool_loops(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        payload = params or {}
+        action = payload.get("action", "list")
+        if action == "resolve" and payload.get("loop_id"):
+            ok = self.loops.resolve_loop(payload["loop_id"])
             return json.dumps({"resolved": ok})
         return json.dumps({"loops": [lp.model_dump(mode="json") for lp in self.repo.list_loops(status="open")]})
 
-    def handle_tool_autonomy(self, params: dict[str, Any], **kwargs: Any) -> str:
-        cat = params.get("category")
-        pol = params.get("policy")
-        if cat and pol in {"auto", "ask", "deny"}:
-            thresh = float(params.get("min_confidence", 0.90))
-            self.config.autonomy.categories[cat] = AutonomyCategoryConfig(policy=pol, min_confidence=thresh)
+    def handle_tool_autonomy(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        self._sync_runtime()
+        payload = params or {}
+        cat = payload.get("category")
+        pol = payload.get("policy")
+        if cat and pol is not None:
+            if pol not in {"auto", "ask", "deny"}:
+                return json.dumps({"error": f"Invalid policy '{pol}'. Expected auto, ask, or deny."})
+            try:
+                thresh = float(payload.get("min_confidence", 0.90))
+                cat_cfg = AutonomyCategoryConfig(policy=pol, min_confidence=thresh)
+            except (TypeError, ValueError, ValidationError):
+                return json.dumps({"error": "Invalid min_confidence. Must be a float between 0.0 and 1.0."})
+            self.config.autonomy.categories[cat] = cat_cfg
+            self._persist_autonomy_category(cat, cat_cfg)
         return json.dumps({k: v.model_dump() for k, v in self.config.autonomy.categories.items()})
