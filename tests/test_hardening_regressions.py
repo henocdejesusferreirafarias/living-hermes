@@ -462,7 +462,7 @@ def test_register_forwards_feedback_replies_and_uses_llm_investigator(tmp_path: 
             sent.append({"channel_id": channel_id, "text": text, "buttons": buttons})
 
         def llm_complete(self, prompt: str) -> str:
-            if "System 2 Investigator" in prompt:
+            if "System 2" in prompt:
                 return json.dumps({
                     "topic": "Concurso DETRAN",
                     "summary": "Síntese real do System 2 via LLM.",
