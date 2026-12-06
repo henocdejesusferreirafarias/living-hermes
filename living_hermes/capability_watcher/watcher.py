@@ -100,6 +100,9 @@ class CapabilityWatcher:
 
         now = datetime.now(timezone.utc)
         for probe in existing_probes:
+            # Generic user-registered CLI probes (cli::*) are not in Hermes's MCP tool registry
+            if probe.tool_name.startswith("cli::"):
+                continue
             if probe.tool_name not in curr_names and probe.status == "active":
                 probe.status = "paused_missing_tool"
                 probe.updated_at = now

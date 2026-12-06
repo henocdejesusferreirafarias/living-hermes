@@ -29,8 +29,10 @@ from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.models import ActionProposal, ChannelActivity, InvestigationResult
 from living_hermes.probes.cli_sources import (
+    CLI_TOOL_PREFIX,
     COMPOSIO_TOOL_PREFIX,
     discover_composio_tools,
+    execute_cli_probe,
     execute_composio_tool,
 )
 from living_hermes.probes.compiler import ProbeCompiler
@@ -147,6 +149,9 @@ def register(ctx: Any) -> None:
     def _invoke_tool(tool_name: str, args: dict[str, Any]) -> Any:
         if tool_name.startswith(COMPOSIO_TOOL_PREFIX):
             return execute_composio_tool(tool_name, args)
+        if tool_name.startswith(CLI_TOOL_PREFIX):
+            argv = args.get("argv")
+            return execute_cli_probe(argv)  # type: ignore[arg-type]
         invoker = getattr(ctx, "invoke_tool", None)
         if callable(invoker):
             return invoker(tool_name, args)
@@ -354,7 +359,8 @@ def register(ctx: Any) -> None:
         memory, packer, decision_engine, policy_gate, investigator, executor, router, feedback,
         selector=selector,
     )
-    commands = LivingCommands(config, repo, loops, executor)
+    set_cfg = getattr(ctx, "set_config", None)
+    commands = LivingCommands(config, repo, loops, executor, set_config_fn=set_cfg if callable(set_cfg) else None)
 
     # 1. Register tools (must match plugin.yaml provides_tools)
     ctx.register_tool(
@@ -374,6 +380,39 @@ def register(ctx: Any) -> None:
         toolset="living_hermes",
         schema={"name": "living_manage_autonomy", "description": "Inspect or update Living Hermes per-category autonomy policies.", "parameters": {"type": "object", "properties": {"category": {"type": "string"}, "policy": {"type": "string"}, "min_confidence": {"type": "number"}}}},
         handler=commands.handle_tool_autonomy,
+    )
+    ctx.register_tool(
+        name="living_register_cli_probe",
+        toolset="living_hermes",
+        schema={
+            "name": "living_register_cli_probe",
+            "description": "Register and dry-run validate a read-only deterministic CLI probe (argv list, shell=False) for zero-LLM background monitoring in Living Hermes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "probe_id": {"type": "string", "description": "Unique slug, e.g. 'gh-open-prs' or 'himalaya-inbox'."},
+                    "argv": {"type": "array", "items": {"type": "string"}, "description": "Read-only command argv list returning JSON, e.g. ['gh', 'pr', 'list', '--json', 'number,title,url,updatedAt']."},
+                    "source_kind": {"type": "string", "enum": ["email", "calendar", "repo", "tasks", "feed", "custom"]},
+                    "items_path": {"type": "string", "description": "Dot-path to JSON list, or '' if root is already a JSON array."},
+                    "field_map": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "body": {"type": "string"},
+                            "actor": {"type": "string"},
+                            "timestamp": {"type": "string"},
+                            "url": {"type": "string"},
+                        },
+                        "required": ["id", "title"],
+                    },
+                    "cursor_strategy": {"type": "string", "enum": ["timestamp", "opaque_token", "id_set"]},
+                    "poll_interval_seconds": {"type": "integer", "minimum": 60, "maximum": 86400},
+                },
+                "required": ["probe_id", "argv", "field_map"],
+            },
+        },
+        handler=commands.handle_tool_register_cli_probe,
     )
 
     def _resolve_channel(kwargs: dict[str, Any]) -> tuple[str, str]:

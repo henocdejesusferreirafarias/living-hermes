@@ -12,6 +12,7 @@ provides_tools:
   - living_status
   - living_manage_loops
   - living_manage_autonomy
+  - living_register_cli_probe
 
 provides_hooks:
   - on_session_start

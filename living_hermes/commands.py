@@ -2,14 +2,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-from typing import Any
+import re
+from typing import Any, Callable
 
 from pydantic import ValidationError
 
 from living_hermes.config import AutonomyCategoryConfig, LivingHermesConfig
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.loops.manager import OpenLoopManager
-from living_hermes.models import ActionProposal
+from living_hermes.models import ActionProposal, ProbeFieldMap, ProbeRecipe, ProbeRecord, utc_now
+from living_hermes.probes.cli_sources import CLI_TOOL_PREFIX, execute_cli_probe, validate_cli_argv
+from living_hermes.probes.schema import extract_by_path
 from living_hermes.storage.repositories import StorageRepository
 
 
@@ -20,11 +23,22 @@ class LivingCommands:
         repo: StorageRepository,
         loops: OpenLoopManager,
         executor: ActionExecutor,
+        set_config_fn: Callable[[str, Any], None] | None = None,
+        cli_runner_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.config = config
         self.repo = repo
         self.loops = loops
         self.executor = executor
+        self.set_config_fn = set_config_fn
+        self.cli_runner_fn = cli_runner_fn
+
+    def _sync_host_config(self, key: str, value: Any) -> None:
+        if callable(self.set_config_fn):
+            try:
+                self.set_config_fn(key, value)
+            except Exception:
+                pass
 
     def _sync_runtime(self) -> None:
         self.config.apply_runtime_settings(self.repo.list_runtime_settings())
@@ -85,16 +99,19 @@ class LivingCommands:
         if sub == "mode" and len(parts) >= 2 and parts[1] in {"shadow", "live"}:
             self.config.mode = parts[1]  # type: ignore[assignment]
             self.repo.set_runtime_setting("mode", self.config.mode)
+            self._sync_host_config("mode", self.config.mode)
             return f"Living Hermes agora está em modo `{self.config.mode}`."
 
         if sub == "pause":
             self.config.paused = True
             self.repo.set_runtime_setting("paused", True)
+            self._sync_host_config("paused", True)
             return "Living Hermes pausado."
 
         if sub == "resume":
             self.config.paused = False
             self.repo.set_runtime_setting("paused", False)
+            self._sync_host_config("paused", False)
             return "Living Hermes retomado."
 
         if sub == "autonomy":
@@ -179,3 +196,84 @@ class LivingCommands:
             self.config.autonomy.categories[cat] = cat_cfg
             self._persist_autonomy_category(cat, cat_cfg)
         return json.dumps({k: v.model_dump() for k, v in self.config.autonomy.categories.items()})
+
+    def handle_tool_register_cli_probe(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        payload = params or {}
+        raw_id = str(payload.get("probe_id") or "").strip()
+        probe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_id).strip("-").lower()
+        if not probe_id:
+            return json.dumps({"registered": False, "error": "Missing or invalid 'probe_id'."})
+
+        argv = payload.get("argv")
+        try:
+            validated_argv = validate_cli_argv(argv)  # type: ignore[arg-type]
+        except Exception as exc:
+            return json.dumps({"registered": False, "error": str(exc)})
+
+        raw_fm = payload.get("field_map")
+        if not isinstance(raw_fm, dict):
+            return json.dumps({"registered": False, "error": "Missing 'field_map' object with at least 'id' and 'title'."})
+
+        items_path = str(payload.get("items_path") or "")
+        try:
+            recipe = ProbeRecipe(
+                probe_id=probe_id,
+                tool_name=f"{CLI_TOOL_PREFIX}{probe_id}",
+                source_kind=payload.get("source_kind", "custom"),
+                args_template={"argv": validated_argv},
+                items_path=items_path,
+                field_map=ProbeFieldMap.model_validate(raw_fm),
+                cursor_strategy=payload.get("cursor_strategy", "id_set"),
+                poll_interval_seconds=int(payload.get("poll_interval_seconds", 300)),
+            )
+        except Exception as exc:
+            return json.dumps({"registered": False, "error": f"Invalid probe recipe: {exc}"})
+
+        # Mandatory live read-only dry-run before activating
+        try:
+            raw_out = execute_cli_probe(
+                validated_argv,
+                runner_fn=self.cli_runner_fn,
+                resolve_bin=(self.cli_runner_fn is None),
+            )
+        except Exception as exc:
+            return json.dumps({"registered": False, "error": f"Dry-run execution failed: {exc}"})
+
+        items = extract_by_path(raw_out, recipe.items_path)
+        if not isinstance(items, list):
+            return json.dumps({
+                "registered": False,
+                "error": f"items_path='{recipe.items_path}' did not resolve to a JSON list (got {type(items).__name__}).",
+                "sample_output": json.dumps(raw_out, ensure_ascii=False, default=str)[:600],
+            })
+
+        first_title = None
+        if items:
+            sample = items[0]
+            if not isinstance(sample, dict):
+                return json.dumps({"registered": False, "error": "Items in list must be JSON objects."})
+            if extract_by_path(sample, recipe.field_map.id) is None or extract_by_path(sample, recipe.field_map.title) is None:
+                return json.dumps({
+                    "registered": False,
+                    "error": f"field_map id='{recipe.field_map.id}' or title='{recipe.field_map.title}' missing in sample item.",
+                    "sample_keys": list(sample.keys())[:25],
+                })
+            first_title = str(extract_by_path(sample, recipe.field_map.title))[:120]
+
+        record = ProbeRecord(
+            probe_id=recipe.probe_id,
+            tool_name=recipe.tool_name,
+            source_kind=recipe.source_kind,
+            recipe=recipe,
+            status="active",
+            updated_at=utc_now(),
+        )
+        self.repo.upsert_probe(record)
+        return json.dumps({
+            "registered": True,
+            "probe_id": record.probe_id,
+            "tool_name": record.tool_name,
+            "poll_interval_seconds": recipe.poll_interval_seconds,
+            "sample_items_count": len(items),
+            "sample_first_title": first_title,
+        }, ensure_ascii=False)

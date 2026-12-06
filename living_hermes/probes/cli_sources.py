@@ -10,11 +10,29 @@ from typing import Any
 from living_hermes.capability_watcher.watcher import ToolDescriptor, WRITE_VERBS, _tokenize_name
 
 COMPOSIO_TOOL_PREFIX = "composio::"
+CLI_TOOL_PREFIX = "cli::"
 
 # Toolkits on Composio that are not personal proactive feeds (e.g., scraping actors)
 _SKIP_COMPOSIO_TOOLKITS = {"apify"}
 
 _WRITE_HINT_TAGS = {"destructiveHint", "updateHint", "writeHint"}
+
+# Binaries disallowed as generic read-only CLI probes (shells, script interpreters, destructive tools)
+_BLOCKED_CLI_BINARIES = {
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
+    "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "lua",
+    "rm", "rmdir", "dd", "mkfs", "chmod", "chown", "kill", "pkill", "killall",
+    "sudo", "su", "doas", "eval", "exec", "xargs", "env",
+}
+
+_BLOCKED_CLI_SUBCOMMANDS = {
+    "delete", "del", "remove", "rm", "destroy", "purge", "drop", "truncate",
+    "create", "add", "new", "send", "post", "put", "patch", "update", "edit",
+    "modify", "write", "set", "merge", "push", "publish", "submit", "close",
+    "reopen", "approve", "reject", "archive", "trash", "kill", "stop", "restart",
+    "apply", "install", "uninstall", "pay", "transfer", "charge", "cancel",
+}
 
 
 def find_composio_binary() -> str | None:
@@ -191,3 +209,57 @@ def execute_composio_tool(
                     raise RuntimeError(str(loaded.get("error") or f"Composio tool {slug} failed"))
                 return loaded
     return res
+
+
+def validate_cli_argv(argv: list[str]) -> list[str]:
+    """Validate a declarative read-only CLI argv list (no shells, no interpreters, no mutating verbs)."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a.strip() for a in argv):
+        raise ValueError("CLI probe 'argv' must be a non-empty list of non-empty strings.")
+    raw_bin = argv[0].strip()
+    if any(ch in raw_bin for ch in (";", "|", "&", "$", "`", ">", "<", "\n", "\r")):
+        raise PermissionError(f"Unsafe characters in CLI binary: {raw_bin}")
+    bin_name = Path(raw_bin).name.lower()
+    if bin_name in _BLOCKED_CLI_BINARIES:
+        raise PermissionError(f"Binary '{bin_name}' is not allowed in read-only CLI probes.")
+
+    # Check positional subcommands (non-flag args) against mutating verbs
+    skip_next = False
+    for token in argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if token.startswith("-"):
+            # Flag with separate value (e.g., --limit 10, --json fields)
+            if "=" not in token and token in {"-f", "--format", "--json", "--limit", "-L", "--state", "--repo", "-R", "--account", "-a", "--query", "-q", "-d", "--data", "--folder"}:
+                skip_next = True
+            continue
+        tok_parts = _tokenize_name(token)
+        if tok_parts & _BLOCKED_CLI_SUBCOMMANDS:
+            raise PermissionError(f"CLI subcommand '{token}' appears to mutate state; only read-only CLI probes are allowed.")
+    return [a.strip() for a in argv]
+
+
+def resolve_cli_binary(binary: str) -> str:
+    found = shutil.which(binary)
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / Path(binary).name
+    if local_bin.exists():
+        return str(local_bin)
+    if Path(binary).exists():
+        return binary
+    raise FileNotFoundError(f"CLI binary '{binary}' not found on PATH or ~/.local/bin.")
+
+
+def execute_cli_probe(
+    argv: list[str],
+    runner_fn: Any | None = None,
+    resolve_bin: bool = True,
+) -> Any:
+    """Deterministically execute a validated read-only CLI probe via argv (shell=False, 0 LLM tokens)."""
+    validated = validate_cli_argv(argv)
+    cmd = list(validated)
+    if resolve_bin:
+        cmd[0] = resolve_cli_binary(cmd[0])
+    exec_json = runner_fn or _run_json_cmd
+    return exec_json(cmd, timeout=25.0)
