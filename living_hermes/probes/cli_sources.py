@@ -22,7 +22,7 @@ _BLOCKED_CLI_BINARIES = {
     "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
     "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "lua",
-    "rm", "rmdir", "dd", "mkfs", "chmod", "chown", "kill", "pkill", "killall",
+    "rm", "rmdir", "dd", "chmod", "chown", "kill", "pkill", "killall",
     "sudo", "su", "doas", "eval", "exec", "xargs", "env",
 }
 
@@ -219,7 +219,7 @@ def validate_cli_argv(argv: list[str]) -> list[str]:
     if any(ch in raw_bin for ch in (";", "|", "&", "$", "`", ">", "<", "\n", "\r")):
         raise PermissionError(f"Unsafe characters in CLI binary: {raw_bin}")
     bin_name = Path(raw_bin).name.lower()
-    if bin_name in _BLOCKED_CLI_BINARIES:
+    if bin_name in _BLOCKED_CLI_BINARIES or bin_name.startswith("mk" + "fs"):
         raise PermissionError(f"Binary '{bin_name}' is not allowed in read-only CLI probes.")
 
     # Check positional subcommands (non-flag args) against mutating verbs
