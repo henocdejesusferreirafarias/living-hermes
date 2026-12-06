@@ -208,7 +208,15 @@ def register(ctx: Any) -> None:
         if callable(injector):
             try:
                 if channel_id and channel_id != "cli":
-                    if injector(text, role="assistant", session_key=channel_id):
+                    directive = (
+                        "[Living Hermes — Aviso Proativo]\n"
+                        "Você detectou um evento relevante em background. Envie ao usuário em português "
+                        "natural, direto e estilo Dots (sem mencionar 'Living Hermes' ou JSON interno). "
+                        "Se quiser confirmar algum detalhe rápido com suas ferramentas ou memória antes de responder, "
+                        "fique à vontade; mantenha a honestidade sobre o que não foi confirmado:\n\n"
+                        f"{text}"
+                    )
+                    if injector(directive, role="user", session_key=channel_id):
                         return
             except Exception:
                 pass
@@ -243,8 +251,9 @@ def register(ctx: Any) -> None:
                 "signal_id": sig.signal_id,
                 "source": sig.source,
                 "kind": sig.kind,
+                "actor": sig.actor,
                 "title": sig.title,
-                "body": sig.body[:1200],
+                "body": sig.body[:2400],
                 "entities": sig.entities[:10],
                 "url": sig.url,
             },
@@ -261,9 +270,11 @@ def register(ctx: Any) -> None:
             "max_steps": max_steps,
         }
         prompt = (
-            "You are Living Hermes System 2 Investigator. Synthesize a concise, honest, actionable investigation "
-            "using ONLY confirmed facts from the signal, open loops, and memory context. Never invent facts; put "
-            "uncertainties in unconfirmed_gaps. Return ONLY valid JSON with keys: "
+            "Você é o Investigador System 2 do Living Hermes. Escreva TODA a síntese em português do Brasil (pt-BR), "
+            "em tom natural, direto, útil e estilo Dots — usando APENAS fatos confirmados no sinal, nos fios soltos "
+            "(open loops) e no contexto de memória. Nunca invente fatos; coloque explicitamente em unconfirmed_gaps "
+            "o que não pôde ser confirmado. Inclua datas, valores, nomes e links concretos quando existirem no corpo.\n"
+            "Retorne APENAS JSON válido com as chaves: "
             "topic (string), summary (string), facts (list[string]), links (list[{label, url}]), "
             "unconfirmed_gaps (list[string]), recommended_next_step (string), opt_out_hint (string), "
             "next_check_at (ISO-8601 string or null), has_deadline (bool), "
@@ -413,7 +424,7 @@ def register(ctx: Any) -> None:
         )
         user_text = str(kwargs.get("user_message") or kwargs.get("prompt") or "").strip()
         assistant_text = str(kwargs.get("response") or kwargs.get("assistant_message") or "").strip()
-        if not user_text:
+        if not user_text or user_text.startswith("[Living Hermes"):
             return
         result = scheduler.ingest_conversation(
             channel_id=cid,

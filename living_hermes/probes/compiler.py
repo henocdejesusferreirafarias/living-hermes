@@ -75,7 +75,7 @@ class ProbeCompiler:
             "- source_kind (one of: email, calendar, repo, tasks, feed, custom)\n"
             "- args_template (JSON object with small page size like 10-20; omit optional filters unless needed)\n"
             "- items_path (dot-separated path to the list of items, e.g. 'data.messages' or 'data.items')\n"
-            "- field_map: {id, title, body, actor, timestamp, url} (all strings; use \"\" never null for unused fields)\n"
+            "- field_map: {id, title, body, actor, timestamp, url} (all strings; use \"\" never null for unused fields; ALWAYS map 'body' to messageText/preview.body/snippet/description, 'actor' to sender/from/organizer, and 'url' to display_url/htmlLink when present!)\n"
             "- cursor_strategy (EXACTLY one string: 'timestamp', 'opaque_token', or 'id_set')\n"
             "- cursor_response_path (string, e.g. 'data.nextPageToken' or \"\")\n"
             "- poll_interval_seconds (integer between 60 and 86400, e.g. 300)."
@@ -95,6 +95,9 @@ class ProbeCompiler:
             extract_by_path(sample, recipe.field_map.id) is not None
             and extract_by_path(sample, recipe.field_map.title) is not None
         )
+        if ok and recipe.source_kind == "email" and not recipe.field_map.body:
+            if any(k in sample for k in ("messageText", "snippet", "preview", "body", "text")):
+                ok = False
         return ok, raw
 
     def _dry_run_validate(self, recipe: ProbeRecipe) -> bool:

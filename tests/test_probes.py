@@ -227,3 +227,13 @@ def test_non_auth_error_with_author_or_4012_does_not_pause_as_auth_error(repo: S
     assert probe.status == "active"
     assert probe.consecutive_failures == 1
     assert signals == []
+
+
+def test_clean_body_text_strips_html_and_styles():
+    from living_hermes.probes.runner import _clean_body_text
+
+    raw = "<html><style>.x{color:red}</style><body><p>A xGrow encerra em <b>18/12</b> &amp; apaga tudo.</p></body></html>"
+    cleaned = _clean_body_text(raw)
+    assert "<style>" not in cleaned
+    assert "<b>" not in cleaned
+    assert "A xGrow encerra em 18/12 & apaga tudo." == cleaned

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import html
 import re
 from typing import Any
 
@@ -12,6 +13,21 @@ from living_hermes.probes.compiler import ProbeCompiler, ToolInvokerFn, _render_
 from living_hermes.probes.entities import extract_entities
 from living_hermes.probes.schema import extract_by_path
 from living_hermes.storage.repositories import StorageRepository
+
+_STYLE_SCRIPT_RE = re.compile(r"<(?:style|script)[^>]*>.*?</(?:style|script)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_body_text(raw: Any, max_chars: int = 3000) -> str:
+    text = str(raw or "")
+    if not text:
+        return ""
+    if "<" in text and ">" in text:
+        text = _STYLE_SCRIPT_RE.sub(" ", text)
+        text = _HTML_TAG_RE.sub(" ", text)
+        text = html.unescape(text)
+    cleaned = " ".join(text.split())
+    return cleaned[:max_chars]
 
 _AUTH_PATTERNS = (
     re.compile(r"\b401\b"),
@@ -83,7 +99,7 @@ class ProbeRunner:
                 if item_id is None or title is None:
                     raise ValueError("Missing required id/title fields in probe output")
 
-                body = str(extract_by_path(item, recipe.field_map.body) or "") if recipe.field_map.body else ""
+                body = _clean_body_text(extract_by_path(item, recipe.field_map.body)) if recipe.field_map.body else ""
                 actor = str(extract_by_path(item, recipe.field_map.actor) or "") if recipe.field_map.actor else ""
                 ts = str(extract_by_path(item, recipe.field_map.timestamp) or "") if recipe.field_map.timestamp else ""
                 url = str(extract_by_path(item, recipe.field_map.url) or "") if recipe.field_map.url else ""
