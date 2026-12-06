@@ -5,7 +5,12 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any
+
+_PLUGIN_ROOT = str(Path(__file__).resolve().parent)
+if _PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, _PLUGIN_ROOT)
 
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.commands import LivingCommands
