@@ -44,6 +44,7 @@ def test_jev_engine_parses_choice_score_and_noul_probabilities():
     assert g1.worth_investigating is True
     assert g1.urgency == "investigate_now"
     assert g1.engine_used == "jev"
+    assert fake.entered and fake.exited
 
 
 def test_jev_engine_parses_live_typesafe_v1_systemone_response_format():
@@ -66,7 +67,6 @@ def test_jev_engine_parses_live_typesafe_v1_systemone_response_format():
     assert abs(g1.relevance - 0.815) < 0.01
     assert g1.raw_probabilities["worth"] == 0.94
     assert g1.raw_probabilities["urgency"] == 0.53
-    assert fake.entered and fake.exited
 
 
 def test_jev_engine_evaluate_gate2_handles_safe_and_unsafe_auto_execute():
