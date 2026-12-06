@@ -13,6 +13,10 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
+_CLI_SKILL_NAME = "living-cli-probe"
+_CLI_SKILL_DESCRIPTION = "Register any read-only CLI as a Living Hermes probe."
+_CLI_SKILL_MD = Path(__file__).resolve().parent / "skills" / _CLI_SKILL_NAME / "SKILL.md"
+
 from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.commands import LivingCommands
@@ -215,10 +219,12 @@ def register(ctx: Any) -> None:
                 if channel_id and channel_id != "cli":
                     directive = (
                         "[Living Hermes — Aviso Proativo]\n"
-                        "Você detectou um evento relevante em background. Envie ao usuário em português "
-                        "natural, direto e estilo Dots (sem mencionar 'Living Hermes' ou JSON interno). "
-                        "Se quiser confirmar algum detalhe rápido com suas ferramentas ou memória antes de responder, "
-                        "fique à vontade; mantenha a honestidade sobre o que não foi confirmado:\n\n"
+                        "Você detectou um evento relevante em background. Comunique ao usuário em português "
+                        "natural, direto e objetivo — como um assistente pessoal atento (sem mencionar "
+                        "'Living Hermes', probes ou JSON interno). Traga os fatos concretos (datas, valores, "
+                        "links), deixe explícito o que não foi possível confirmar e sugira o próximo passo prático. "
+                        "Se precisar confirmar algum detalhe rápido com suas ferramentas ou memória antes de responder, "
+                        "fique à vontade:\n\n"
                         f"{text}"
                     )
                     if injector(directive, role="user", session_key=channel_id):
@@ -276,9 +282,10 @@ def register(ctx: Any) -> None:
         }
         prompt = (
             "Você é o Investigador System 2 do Living Hermes. Escreva TODA a síntese em português do Brasil (pt-BR), "
-            "em tom natural, direto, útil e estilo Dots — usando APENAS fatos confirmados no sinal, nos fios soltos "
+            "em tom natural, conciso, útil e direto — usando APENAS fatos confirmados no sinal, nos fios soltos "
             "(open loops) e no contexto de memória. Nunca invente fatos; coloque explicitamente em unconfirmed_gaps "
-            "o que não pôde ser confirmado. Inclua datas, valores, nomes e links concretos quando existirem no corpo.\n"
+            "o que não pôde ser confirmado. Inclua datas, valores, nomes e links concretos quando existirem no corpo "
+            "e sugira um próximo passo claro.\n"
             "Retorne APENAS JSON válido com as chaves: "
             "topic (string), summary (string), facts (list[string]), links (list[{label, url}]), "
             "unconfirmed_gaps (list[string]), recommended_next_step (string), opt_out_hint (string), "
@@ -564,6 +571,18 @@ def register(ctx: Any) -> None:
         setup_fn=_setup_cli,
         handler_fn=_handle_cli,
     )
+
+    # 3b. Register bundled CLI-to-probe skill automatically with Hermes
+    register_skill = getattr(ctx, "register_skill", None)
+    if callable(register_skill) and _CLI_SKILL_MD.exists():
+        try:
+            register_skill(
+                name=_CLI_SKILL_NAME,
+                path=_CLI_SKILL_MD,
+                description=_CLI_SKILL_DESCRIPTION,
+            )
+        except Exception:
+            pass
 
     # 4. Lazily start background scheduler in gateway/daemon mode
     explicit_start = bool(getattr(ctx, "start_background", False) or getattr(ctx, "is_gateway", False))

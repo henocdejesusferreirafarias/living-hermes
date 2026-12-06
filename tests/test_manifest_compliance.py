@@ -13,6 +13,7 @@ class MockHermesContext:
         self.hooks: dict[str, list] = {}
         self.commands: dict[str, dict] = {}
         self.cli_commands: dict[str, dict] = {}
+        self.skills: list[dict] = []
         self.config: dict = {"mode": "shadow"}
 
     def register_tool(self, name: str, toolset: str, schema: dict, handler):
@@ -26,6 +27,9 @@ class MockHermesContext:
 
     def register_cli_command(self, name: str, help: str, setup_fn, handler_fn):
         self.cli_commands[name] = {"help": help, "setup_fn": setup_fn, "handler_fn": handler_fn}
+
+    def register_skill(self, name: str, path, description: str = ""):
+        self.skills.append({"name": name, "path": path, "description": description})
 
 
 def test_plugin_yaml_matches_register_ctx_exactly(tmp_path: Path):
@@ -50,6 +54,9 @@ def test_plugin_yaml_matches_register_ctx_exactly(tmp_path: Path):
     assert set(ctx.hooks.keys()) == set(manifest["provides_hooks"])
     assert set(ctx.commands.keys()) == set(manifest["provides_commands"])
     assert "living" in ctx.cli_commands
+    assert len(ctx.skills) == 1
+    assert ctx.skills[0]["name"] == "living-cli-probe"
+    assert len(ctx.skills[0]["description"]) <= 60
 
     # Verify slash command works
     out = ctx.commands["living"]["handler"]("status")

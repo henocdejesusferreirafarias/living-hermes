@@ -1,4 +1,4 @@
-# tests/test_e2e_dots_scenarios.py
+# tests/test_e2e_proactive_scenarios.py
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -42,7 +42,7 @@ class ScenarioJevClient:
         }
 
 
-def test_dots_cinema_and_detran_end_to_end(tmp_db: DatabaseManager, repo: StorageRepository):
+def test_proactive_cinema_and_detran_end_to_end(tmp_db: DatabaseManager, repo: StorageRepository):
     cfg = LivingHermesConfig(mode="live")
     now = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc)
     delivered: list[dict] = []
@@ -107,7 +107,7 @@ def test_dots_cinema_and_detran_end_to_end(tmp_db: DatabaseManager, repo: Storag
     )
 
     # Tick 1: discovers gmail tool, compiles probe, reads cinema email (zero-LLM after compile),
-    # cross-references São Bento-MA from Hermes memory, delivers Dots-style alert to Telegram!
+    # cross-references São Bento-MA from Hermes memory, delivers proactive alert to Telegram!
     gmail_tool = ToolDescriptor(name="gmail_list_messages", toolset="gmail", description="List recent emails")
     res = scheduler.run_tick([gmail_tool], now=now)
 

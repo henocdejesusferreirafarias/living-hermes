@@ -1,6 +1,6 @@
 ---
 name: living-cli-probe
-description: Turn any installed read-only CLI (gh, himalaya, gws, glab, linear, todoist, etc.) into a zero-LLM deterministic background probe for Living Hermes on user request.
+description: Register any read-only CLI as a Living Hermes probe.
 ---
 
 # Living Hermes — Register Any CLI as a Deterministic Probe

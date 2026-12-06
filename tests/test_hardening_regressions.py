@@ -17,7 +17,7 @@ from living_hermes.decision.policy_gate import PolicyGate
 from living_hermes.delivery.feedback import FeedbackInterpreter
 from living_hermes.delivery.router import OmnichannelRouter
 from living_hermes.investigator.executor import ActionExecutor
-from living_hermes.investigator.formatter import render_dots_message
+from living_hermes.investigator.formatter import render_proactive_message
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
@@ -375,7 +375,7 @@ def test_fallback_engine_ignores_duplicate_engine_used_and_formatter_empty_label
     g1 = llm_engine.evaluate_gate1({"signal": {"title": "Prazo"}})
     assert g1.engine_used == "fallback_llm"
 
-    rendered = render_dots_message(
+    rendered = render_proactive_message(
         InvestigationResult(
             signal_id="s1",
             topic="T",

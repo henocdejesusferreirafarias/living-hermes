@@ -5,14 +5,14 @@ from datetime import datetime, timezone
 
 from living_hermes.config import LivingHermesConfig
 from living_hermes.investigator.executor import ActionExecutor
-from living_hermes.investigator.formatter import render_dots_message
+from living_hermes.investigator.formatter import render_proactive_message
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.models import ActionProposal, InvestigationResult, Signal
 from living_hermes.storage.repositories import StorageRepository
 
 
-def test_dots_formatter_renders_facts_honest_gaps_links_and_followup():
+def test_proactive_formatter_renders_facts_honest_gaps_links_and_followup():
     res = InvestigationResult(
         signal_id="sig-1",
         topic="Renovação hjsolucoes.cloud",
@@ -23,7 +23,7 @@ def test_dots_formatter_renders_facts_honest_gaps_links_and_followup():
         recommended_next_step="Conferir em hPanel -> Faturamento -> Assinaturas.",
         next_check_at=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
     )
-    msg = render_dots_message(res)
+    msg = render_proactive_message(res)
     assert "02/01" in msg
     assert "Não consegui confirmar" in msg
     assert "21/12" in msg

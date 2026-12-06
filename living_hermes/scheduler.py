@@ -16,7 +16,7 @@ from living_hermes.decision.policy_gate import PolicyGate
 from living_hermes.delivery.feedback import FeedbackInterpreter
 from living_hermes.delivery.router import OmnichannelRouter
 from living_hermes.investigator.executor import ActionExecutor
-from living_hermes.investigator.formatter import render_dots_message
+from living_hermes.investigator.formatter import render_proactive_message
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
@@ -228,7 +228,7 @@ class LivingScheduler:
 
         delivered: list[str] = []
         if g2.should_notify_now or pending_approval is not None or urgent:
-            rendered = render_dots_message(finding, action_note=action_note)
+            rendered = render_proactive_message(finding, action_note=action_note)
             delivered = self.router.deliver(
                 topic=finding.topic,
                 text=rendered,

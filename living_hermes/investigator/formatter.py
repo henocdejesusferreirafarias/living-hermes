@@ -3,12 +3,12 @@ from __future__ import annotations
 from living_hermes.models import InvestigationResult
 
 
-def render_dots_message(
+def render_proactive_message(
     result: InvestigationResult,
     action_note: str = "",
     approval_prompt: str = "",
 ) -> str:
-    """Render an InvestigationResult into concise, honest, actionable Dots-style prose."""
+    """Render an InvestigationResult into concise, honest, actionable proactive prose."""
     paragraphs: list[str] = [result.summary.strip()]
 
     if result.facts:
