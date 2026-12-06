@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -28,10 +29,12 @@ from living_hermes.decision.jev_engine import JevDecisionEngine
 from living_hermes.decision.policy_gate import PolicyGate
 from living_hermes.delivery.feedback import FeedbackInterpreter
 from living_hermes.delivery.router import OmnichannelRouter
+from living_hermes.investigator.agent_loop import ReadOnlyAgentInvestigator
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
+from living_hermes.memory_bridge.sweeper import MemorySweeper
 from living_hermes.models import ActionProposal, ChannelActivity, InvestigationResult
 from living_hermes.probes.cli_sources import (
     CLI_TOOL_PREFIX,
@@ -239,6 +242,49 @@ def register(ctx: Any) -> None:
             return str(getattr(res, "text", res))
         return "{}"
 
+    def _read_hermes_memory_files(max_chars: int = 6000) -> str:
+        hermes_home = Path.home() / ".hermes"
+        sections: list[str] = []
+        for label, rel in (
+            ("USER.md", Path("memories") / "USER.md"),
+            ("MEMORY.md", Path("memories") / "MEMORY.md"),
+        ):
+            fp = hermes_home / rel
+            if fp.is_file():
+                try:
+                    txt = fp.read_text(encoding="utf-8", errors="ignore").strip()
+                    if txt:
+                        sections.append(f"[{label}]\n{txt[:2200]}")
+                except Exception:
+                    continue
+
+        mem_db = hermes_home / "memory_store.db"
+        if mem_db.is_file():
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True, timeout=2.0)
+                rows = conn.execute(
+                    "SELECT content, category, tags FROM facts ORDER BY updated_at DESC LIMIT 35"
+                ).fetchall()
+                if rows:
+                    fact_lines = [
+                        f"- [{cat or 'fact'}] {str(content).strip()[:220]}"
+                        for content, cat, _tags in rows
+                        if str(content or "").strip()
+                    ]
+                    if fact_lines:
+                        sections.append("[Holographic Facts]\n" + "\n".join(fact_lines))
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        return "\n\n".join(sections)[:max_chars]
+
     def _read_memory(query: str) -> str:
         reader = getattr(ctx, "read_memory", None)
         if callable(reader):
@@ -246,23 +292,33 @@ def register(ctx: Any) -> None:
         dispatcher = getattr(ctx, "dispatch_tool", None)
         if callable(dispatcher):
             for mem_tool, mem_args in (
+                ("fact_store", {"action": "search", "query": query}),
                 ("holographic_search", {"query": query}),
                 ("memory_search", {"query": query}),
                 ("memory", {"action": "search", "query": query}),
             ):
                 try:
                     raw = dispatcher(mem_tool, mem_args)
-                    if raw and "unknown tool" not in str(raw).lower() and "not found" not in str(raw).lower():
+                    low = str(raw).lower()
+                    if raw and "unknown tool" not in low and "not found" not in low and '"error"' not in low:
                         return str(raw)
                 except Exception:
                     continue
-        return ""
+        return _read_hermes_memory_files(max_chars=1800)
 
-    def _send_gateway(channel_id: str, text: str, buttons: list[dict[str, str]] | None = None) -> None:
+    def _read_memory_corpus() -> str:
+        reader = getattr(ctx, "read_memory", None)
+        if callable(reader):
+            txt = str(reader("all active goals, exams, projects, deadlines, trips, pending follow-ups") or "").strip()
+            if txt:
+                return txt[:6000]
+        return _read_hermes_memory_files(max_chars=6000)
+
+    def _send_gateway(channel_id: str, text: str, buttons: list[dict[str, str]] | None = None) -> bool:
         sender = getattr(ctx, "send_message", None)
         if callable(sender):
-            sender(channel_id=channel_id, text=text, buttons=buttons)
-            return
+            res = sender(channel_id=channel_id, text=text, buttons=buttons)
+            return res is not False
         injector = getattr(ctx, "inject_message", None)
         if callable(injector):
             try:
@@ -278,118 +334,23 @@ def register(ctx: Any) -> None:
                         f"{text}"
                     )
                     if injector(directive, role="user", session_key=channel_id):
-                        return
+                        return True
             except Exception:
                 pass
         poster = getattr(ctx, "post_message", None)
         if callable(poster):
             try:
-                poster(text)
+                res = poster(text)
+                return res is not False
             except Exception:
                 pass
+        return False
 
-    def _default_agent_step(payload: dict[str, Any]) -> InvestigationResult:
-        sig = payload["signal"]
-        matched_loops = payload.get("matched_loops") or []
-        memory_context = str(payload.get("memory_context") or "").strip()
-        max_steps = int(payload.get("max_steps", 6))
-
-        fallback_result = InvestigationResult(
-            signal_id=sig.signal_id,
-            loop_id=matched_loops[0].loop_id if matched_loops else None,
-            topic=sig.title or "Atualização",
-            summary=f"{sig.title}: {sig.body[:240]}".strip(": "),
-            facts=[f"Fonte: {sig.source}"],
-            unconfirmed_gaps=[],
-            steps_taken=1,
-        )
-
-        if not _has_llm():
-            return fallback_result
-
-        prompt_context = {
-            "signal": {
-                "signal_id": sig.signal_id,
-                "source": sig.source,
-                "kind": sig.kind,
-                "actor": sig.actor,
-                "title": sig.title,
-                "body": sig.body[:2400],
-                "entities": sig.entities[:10],
-                "url": sig.url,
-            },
-            "matched_loops": [
-                {
-                    "loop_id": lp.loop_id,
-                    "topic": lp.topic,
-                    "summary": lp.summary[:300],
-                    "due_at": lp.due_at.isoformat() if lp.due_at else None,
-                }
-                for lp in matched_loops[:5]
-            ],
-            "memory_context": memory_context[:1500],
-            "max_steps": max_steps,
-        }
-        prompt = (
-            "Você é o Investigador System 2 do Living Hermes. Escreva TODA a síntese em português do Brasil (pt-BR), "
-            "em tom natural, conciso, útil e direto — usando APENAS fatos confirmados no sinal, nos fios soltos "
-            "(open loops) e no contexto de memória. Nunca invente fatos; coloque explicitamente em unconfirmed_gaps "
-            "o que não pôde ser confirmado. Inclua datas, valores, nomes e links concretos quando existirem no corpo "
-            "e sugira um próximo passo claro.\n"
-            "Retorne APENAS JSON válido com as chaves: "
-            "topic (string), summary (string), facts (list[string]), links (list[{label, url}]), "
-            "unconfirmed_gaps (list[string]), recommended_next_step (string), opt_out_hint (string), "
-            "next_check_at (ISO-8601 string or null), has_deadline (bool), "
-            "proposed_action ({category, tool_name, target, args, reversible, summary} or null).\n\n"
-            + json.dumps(prompt_context, ensure_ascii=False)
-        )
-
-        try:
-            raw = _llm_complete(prompt)
-            parsed = _extract_json_object(raw)
-            if not parsed or not parsed.get("summary"):
-                return fallback_result
-
-            next_check_at = None
-            raw_next = parsed.get("next_check_at")
-            if isinstance(raw_next, str) and raw_next.strip():
-                try:
-                    next_check_at = datetime.fromisoformat(raw_next.replace("Z", "+00:00"))
-                except ValueError:
-                    next_check_at = None
-
-            proposed_action = None
-            raw_action = parsed.get("proposed_action")
-            if isinstance(raw_action, dict):
-                try:
-                    proposed_action = ActionProposal.model_validate(raw_action)
-                except Exception:
-                    proposed_action = None
-
-            raw_links = parsed.get("links")
-            links: list[dict[str, str]] = []
-            if isinstance(raw_links, list):
-                for item in raw_links:
-                    if isinstance(item, dict) and item.get("url"):
-                        links.append({"label": str(item.get("label") or "Link"), "url": str(item["url"])})
-
-            return InvestigationResult(
-                signal_id=sig.signal_id,
-                loop_id=matched_loops[0].loop_id if matched_loops else None,
-                topic=str(parsed.get("topic") or sig.title or "Atualização"),
-                summary=str(parsed["summary"]),
-                facts=[str(f) for f in (parsed.get("facts") or []) if str(f).strip()],
-                links=links,
-                unconfirmed_gaps=[str(g) for g in (parsed.get("unconfirmed_gaps") or []) if str(g).strip()],
-                recommended_next_step=str(parsed.get("recommended_next_step") or ""),
-                opt_out_hint=str(parsed.get("opt_out_hint") or ""),
-                next_check_at=next_check_at,
-                proposed_action=proposed_action,
-                has_deadline=bool(parsed.get("has_deadline", False)),
-                steps_taken=1,
-            )
-        except Exception:
-            return fallback_result
+    agent_step = ReadOnlyAgentInvestigator(
+        llm_complete_fn=_llm_complete if _has_llm() else None,
+        tool_invoker_fn=_invoke_tool,
+        tools_provider_fn=lambda: _discover_hermes_tools(ctx),
+    )
 
     watcher = CapabilityWatcher(repo, config)
     compiler = ProbeCompiler(repo, _llm_complete, _invoke_tool)
@@ -397,6 +358,12 @@ def register(ctx: Any) -> None:
     bus = SignalBus(repo)
     loops = OpenLoopManager(repo)
     memory = MemoryBridge(repo, _read_memory)
+    memory_sweeper = MemorySweeper(
+        repo=repo,
+        loops=loops,
+        corpus_fn=_read_memory_corpus,
+        llm_complete_fn=_llm_complete if _has_llm() else None,
+    )
     packer = ContextPacker(config.jev.max_state_chars)
     decision_engine = ResilientDecisionEngine(
         primary=JevDecisionEngine(config.jev),
@@ -405,7 +372,7 @@ def register(ctx: Any) -> None:
         cooldown_seconds=config.jev.circuit_breaker_cooldown_seconds,
     )
     policy_gate = PolicyGate(config)
-    investigator = HermesInvestigator(config, repo, memory, _default_agent_step)
+    investigator = HermesInvestigator(config, repo, memory, agent_step)
     executor = ActionExecutor(config, repo, _invoke_tool)
     router = OmnichannelRouter(config, repo, _send_gateway)
     feedback = FeedbackInterpreter(repo, loops, executor)
@@ -415,6 +382,7 @@ def register(ctx: Any) -> None:
         config, db, repo, watcher, compiler, probe_runner, bus, loops,
         memory, packer, decision_engine, policy_gate, investigator, executor, router, feedback,
         selector=selector,
+        memory_sweeper=memory_sweeper,
     )
     set_cfg = getattr(ctx, "set_config", None)
     commands = LivingCommands(config, repo, loops, executor, set_config_fn=set_cfg if callable(set_cfg) else None)
@@ -673,11 +641,13 @@ def register(ctx: Any) -> None:
                 try:
                     res = scheduler.run_tick(_discover_hermes_tools(ctx), force_rescan=True)
                     probes = res.get("compiled_probes", [])
+                    swept = res.get("memory_swept_loops", [])
                     msg = (
                         f"Setup do Living Hermes concluído!\n"
                         f"- Probes compilados agora: {len(probes)} ({', '.join(probes) if probes else 'nenhum novo'})\n"
+                        f"- Open Loops descobertos da memória: {len(swept)} ({', '.join(swept) if swept else 'nenhum novo'})\n"
                         f"- Sinais processados: {res.get('signals_processed', 0)}\n"
-                        f"Use `/living probes` ou `/living status` para ver detalhes."
+                        f"Use `/living loops`, `/living probes` ou `/living status` para ver detalhes."
                     )
                     _send_gateway(cid, msg, None)
                 except Exception as exc:

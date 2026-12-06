@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+
+from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
+from living_hermes.config import LivingHermesConfig
+from living_hermes.decision.context_packer import ContextPacker
+from living_hermes.decision.policy_gate import PolicyGate
+from living_hermes.delivery.feedback import FeedbackInterpreter
+from living_hermes.delivery.router import OmnichannelRouter
+from living_hermes.investigator.agent_loop import (
+    ReadOnlyAgentInvestigator,
+    is_safe_readonly_call,
+    is_safe_readonly_descriptor,
+    select_readonly_tools,
+)
+from living_hermes.investigator.executor import ActionExecutor
+from living_hermes.investigator.runner import HermesInvestigator
+from living_hermes.loops.manager import OpenLoopManager
+from living_hermes.memory_bridge.bridge import MemoryBridge
+from living_hermes.memory_bridge.sweeper import MemorySweeper
+from living_hermes.models import ChannelActivity, Gate1Decision, Gate2Decision, Signal
+from living_hermes.probes.compiler import ProbeCompiler
+from living_hermes.probes.runner import ProbeRunner
+from living_hermes.scheduler import LivingScheduler
+from living_hermes.signals.bus import SignalBus
+from living_hermes.storage.db import DatabaseManager
+from living_hermes.storage.repositories import StorageRepository
+
+
+def test_memory_sweeper_extracts_latent_loops_and_caches_unchanged_corpus(
+    tmp_db: DatabaseManager,
+    repo: StorageRepository,
+):
+    loops = OpenLoopManager(repo)
+    llm_calls: list[str] = []
+    corpus_state = {"text": "Usuário estuda para o concurso do DETRAN-MA e aguarda publicação do edital."}
+
+    def fake_llm(prompt: str) -> str:
+        llm_calls.append(prompt)
+        return json.dumps({
+            "loops": [
+                {
+                    "topic": "Edital Concurso DETRAN-MA",
+                    "kind": "web_watch",
+                    "summary": "Acompanhar se o edital do concurso DETRAN-MA foi publicado.",
+                    "entities": ["DETRAN-MA", "edital"],
+                    "due_at": None,
+                }
+            ]
+        })
+
+    sweeper = MemorySweeper(
+        repo=repo,
+        loops=loops,
+        corpus_fn=lambda: corpus_state["text"],
+        llm_complete_fn=fake_llm,
+        interval_seconds=86400,
+    )
+    t0 = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc)
+
+    created = sweeper.sweep(now=t0)
+    assert len(created) == 1
+    assert created[0].topic == "Edital Concurso DETRAN-MA"
+    assert created[0].kind == "web_watch"
+    assert len(llm_calls) == 1
+
+    # Within 24h cooldown -> 0 LLM calls
+    assert sweeper.sweep(now=t0 + timedelta(hours=3)) == []
+    assert len(llm_calls) == 1
+
+    # After 24h, same SHA-256 memory corpus -> 0 LLM calls
+    assert sweeper.sweep(now=t0 + timedelta(hours=25)) == []
+    assert len(llm_calls) == 1
+
+    # After 24h again with NEW memory content -> runs 1 LLM call
+    corpus_state["text"] += " Também planeja viagem para Lisboa em março."
+    sweeper.sweep(now=t0 + timedelta(hours=50))
+    assert len(llm_calls) == 2
+
+
+def test_readonly_tool_guard_allows_safe_reads_and_blocks_writes():
+    tools = [
+        ToolDescriptor(name="web_search", toolset="web", description="Search the web"),
+        ToolDescriptor(name="web_extract", toolset="web", description="Extract page content"),
+        ToolDescriptor(name="session_search", toolset="sessions", description="Search past sessions"),
+        ToolDescriptor(name="fact_store", toolset="holographic", description="Manage facts"),
+        ToolDescriptor(name="terminal", toolset="terminal", description="Run shell commands"),
+        ToolDescriptor(name="write_file", toolset="file", description="Write a file"),
+        ToolDescriptor(name="schedule_cronjob", toolset="cron", description="Schedule cronjob"),
+        ToolDescriptor(name="gmail_send_email", toolset="gmail", description="Send email"),
+        ToolDescriptor(name="gmail_list_messages", toolset="gmail", description="List recent emails"),
+        ToolDescriptor(name="living_status", toolset="living_hermes", description="Status"),
+    ]
+
+    selected = select_readonly_tools(tools)
+    selected_names = {t.name for t in selected}
+    assert {"web_search", "web_extract", "session_search", "fact_store", "gmail_list_messages"} <= selected_names
+    assert not ({"terminal", "write_file", "schedule_cronjob", "gmail_send_email", "living_status"} & selected_names)
+    assert is_safe_readonly_descriptor(ToolDescriptor(name="terminal", toolset="t", description="read status")) is False
+
+    allowed = {t.name: t for t in selected}
+    assert is_safe_readonly_call("web_search", {"query": "DETRAN-MA"}, allowed)[0] is True
+    assert is_safe_readonly_call("fact_store", {"action": "search", "query": "DETRAN"}, allowed)[0] is True
+    assert is_safe_readonly_call("fact_store", {"action": "forget", "fact_id": 1}, allowed)[0] is False
+    assert is_safe_readonly_call("fact_store", {"action": "add", "content": "x"}, allowed)[0] is False
+    assert is_safe_readonly_call("terminal", {"command": "ls"}, allowed)[0] is False
+
+
+def test_readonly_agent_investigator_runs_web_search_and_blocks_mutating_attempts():
+    invoked: list[tuple[str, dict]] = []
+    step_num = {"i": 0}
+
+    def fake_llm(prompt: str) -> str:
+        step_num["i"] += 1
+        if step_num["i"] == 1:
+            # Model tries a forbidden write tool first -> must be blocked without invoking
+            return json.dumps({
+                "action": "call_tool",
+                "tool": "terminal",
+                "args": {"command": "rm -rf /"},
+                "reason": "bad attempt",
+            })
+        if step_num["i"] == 2:
+            # Model calls safe web_search
+            return json.dumps({
+                "action": "call_tool",
+                "tool": "web_search",
+                "args": {"query": "edital concurso DETRAN-MA 2026"},
+                "reason": "Verificar se saiu o edital",
+            })
+        assert "blocked_by_readonly_guard" in prompt
+        assert "Edital publicado no DOE" in prompt
+        return json.dumps({
+            "action": "final",
+            "has_new_info": True,
+            "topic": "Concurso DETRAN-MA",
+            "summary": "Saiu o edital do DETRAN-MA hoje no Diário Oficial.",
+            "facts": ["Edital publicado no DOE em 06/12/2026."],
+            "links": [{"label": "Diário Oficial MA", "url": "https://diariooficial.ma.gov.br/detran"}],
+            "unconfirmed_gaps": ["Valor da taxa de inscrição não confirmado."],
+            "recommended_next_step": "Conferir requisitos e prazo de inscrição.",
+            "has_deadline": True,
+        })
+
+    def fake_invoke(name: str, args: dict):
+        invoked.append((name, args))
+        return {"results": [{"title": "Edital publicado no DOE", "url": "https://diariooficial.ma.gov.br/detran"}]}
+
+    tools = [
+        ToolDescriptor(name="web_search", toolset="web", description="Search the web", parameters={"properties": {"query": {"type": "string"}}}),
+        ToolDescriptor(name="terminal", toolset="terminal", description="Run shell"),
+    ]
+    agent = ReadOnlyAgentInvestigator(
+        llm_complete_fn=fake_llm,
+        tool_invoker_fn=fake_invoke,
+        tools_provider_fn=lambda: tools,
+    )
+    sig = Signal(signal_id="due-1", source="open_loop", kind="loop_due", title="Edital DETRAN-MA", body="Checar edital")
+    res = agent({"signal": sig, "matched_loops": [], "memory_context": "", "max_steps": 4})
+
+    assert invoked == [("web_search", {"query": "edital concurso DETRAN-MA 2026"})]
+    assert res.has_new_info is True
+    assert res.steps_taken == 3
+    assert "DETRAN-MA" in res.summary
+    assert res.links[0]["url"] == "https://diariooficial.ma.gov.br/detran"
+
+
+def test_e2e_memory_sweep_to_silent_web_check_then_proactive_alert(
+    tmp_db: DatabaseManager,
+    repo: StorageRepository,
+):
+    cfg = LivingHermesConfig(mode="live")
+    t0 = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc)
+    repo.touch_channel(ChannelActivity(channel_id="whatsapp:5598", platform="whatsapp", last_seen_at=t0))
+
+    sent: list[dict] = []
+    web_news = {"published": False}
+
+    def fake_tool_invoker(name: str, args: dict):
+        if name == "web_search":
+            if not web_news["published"]:
+                return {"results": [{"title": "Sem edital publicado ainda", "snippet": "Nenhuma novidade."}]}
+            return {"results": [{"title": "Saiu edital DETRAN-MA!", "url": "https://detran.ma.gov.br/edital"}]}
+        return {"ok": True}
+
+    def fake_agent_llm(prompt: str) -> str:
+        if '"tool_results_so_far": []' in prompt:
+            return json.dumps({
+                "action": "call_tool",
+                "tool": "web_search",
+                "args": {"query": "edital concurso DETRAN-MA"},
+                "reason": "Checar novidade do edital",
+            })
+        if "Saiu edital DETRAN-MA!" in prompt:
+            return json.dumps({
+                "action": "final",
+                "has_new_info": True,
+                "topic": "Concurso DETRAN-MA",
+                "summary": "O edital do DETRAN-MA acabou de ser publicado!",
+                "facts": ["Publicado no portal oficial."],
+                "links": [{"label": "Edital DETRAN-MA", "url": "https://detran.ma.gov.br/edital"}],
+                "unconfirmed_gaps": [],
+                "recommended_next_step": "Ler o edital e anotar datas de inscrição.",
+                "next_check_at": (t0 + timedelta(days=3)).isoformat(),
+            })
+        return json.dumps({
+            "action": "final",
+            "has_new_info": False,
+            "topic": "Concurso DETRAN-MA",
+            "summary": "Sem novidade sobre o edital hoje.",
+            "facts": [],
+            "unconfirmed_gaps": ["Ainda sem previsão oficial."],
+            "next_check_at": (t0 + timedelta(hours=24)).isoformat(),
+        })
+
+    def fake_sweep_llm(_prompt: str) -> str:
+        return json.dumps({
+            "loops": [{
+                "topic": "Concurso DETRAN-MA",
+                "kind": "web_watch",
+                "summary": "Usuário tem interesse no concurso do DETRAN-MA.",
+                "entities": ["DETRAN-MA"],
+            }]
+        })
+
+    class DeferringGate1AndNotifyGate2:
+        def evaluate_gate1(self, state):
+            # Even when Gate 1 says defer on a due web_watch loop, scheduler must still run System 2 web check!
+            return Gate1Decision(
+                creates_or_updates_loop=False,
+                loop_kind="web_watch",
+                worth_investigating=False,
+                relevance=0.5,
+                urgency="defer",
+            )
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=True, notification_value=0.92)
+
+    tools = [ToolDescriptor(name="web_search", toolset="web", description="Search the web")]
+    loops = OpenLoopManager(repo)
+    memory = MemoryBridge(repo, lambda _q: "Interesse no concurso DETRAN-MA")
+    sweeper = MemorySweeper(repo, loops, lambda: "Memória antiga: concurso DETRAN-MA", fake_sweep_llm)
+    agent_step = ReadOnlyAgentInvestigator(fake_agent_llm, fake_tool_invoker, lambda: tools)
+    watcher = CapabilityWatcher(repo, cfg)
+    compiler = ProbeCompiler(repo, lambda _p: "{}", fake_tool_invoker)
+    probe_runner = ProbeRunner(repo, fake_tool_invoker, compiler)
+    bus = SignalBus(repo)
+    packer = ContextPacker(cfg.jev.max_state_chars)
+    gate = PolicyGate(cfg)
+    investigator = HermesInvestigator(cfg, repo, memory, agent_step)
+    executor = ActionExecutor(cfg, repo, fake_tool_invoker)
+    router = OmnichannelRouter(cfg, repo, lambda cid, txt, btns: sent.append({"cid": cid, "txt": txt}))
+    feedback = FeedbackInterpreter(repo, loops, executor)
+
+    sched = LivingScheduler(
+        cfg, tmp_db, repo, watcher, compiler, probe_runner, bus, loops,
+        memory, packer, DeferringGate1AndNotifyGate2(), gate, investigator, executor, router, feedback,
+        memory_sweeper=sweeper,
+    )
+
+    # Tick 1 (setup): MemorySweeper discovers DETRAN-MA loop from old memory
+    r1 = sched.run_tick(tools, now=t0, force_rescan=True)
+    assert r1["memory_swept_loops"] == ["Concurso DETRAN-MA"]
+    assert len(sent) == 0
+
+    # Tick 2 (5 min later): loop wakes up, System 2 searches web, finds NO news -> silent snooze (0 notifications)
+    r2 = sched.run_tick(tools, now=t0 + timedelta(minutes=5))
+    assert r2["signals_processed"] == 1
+    assert r2["outcomes"][0]["status"] == "no_new_info"
+    assert len(sent) == 0
+
+    # Tick 3 (24h later): news drops! System 2 searches web, finds edital -> delivers WhatsApp alert
+    web_news["published"] = True
+    r3 = sched.run_tick(tools, now=t0 + timedelta(hours=24, minutes=10))
+    assert r3["signals_processed"] == 1
+    assert len(sent) == 1
+    assert "edital do DETRAN-MA" in sent[0]["txt"]
+    assert "https://detran.ma.gov.br/edital" in sent[0]["txt"]

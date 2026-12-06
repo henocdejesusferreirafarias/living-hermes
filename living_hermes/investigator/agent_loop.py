@@ -1,0 +1,456 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import re
+import time
+from typing import Any, Callable
+
+from living_hermes.capability_watcher.watcher import (
+    OWN_TOOL_PREFIX,
+    READ_VERBS,
+    WRITE_VERBS,
+    ToolDescriptor,
+    _tokenize_name,
+)
+from living_hermes.models import ActionProposal, InvestigationResult
+
+LLMCompleteFn = Callable[[str], str]
+ToolInvokerFn = Callable[[str, dict[str, Any]], Any]
+ToolsProviderFn = Callable[[], list[ToolDescriptor]]
+
+CORE_READONLY_TOOLS = (
+    "web_search",
+    "web_extract",
+    "session_search",
+    "fact_store",
+    "memory",
+    "read_file",
+    "search_files",
+)
+
+_ACTION_GATED_READONLY_TOOLS: dict[str, set[str]] = {
+    "fact_store": {"search", "list", "stats", "history", "get"},
+    "memory": {"search", "list", "read", "get"},
+}
+
+_HARD_BLOCKED_TOOLS = {
+    "terminal",
+    "execute_code",
+    "code_execution",
+    "write_file",
+    "patch",
+    "edit_file",
+    "delete_file",
+    "schedule_cronjob",
+    "create_cronjob",
+    "cron_create",
+    "cron_schedule",
+    "remove_cronjob",
+    "manage_cronjob",
+    "delegate_task",
+    "send_message",
+    "message_agent",
+    "react_to_message",
+    "clarify",
+    "computer_use",
+    "close_terminal",
+    "process_manage",
+    "set_theme",
+    "open_preview",
+    "annotate_preview",
+    "skill_manage",
+    "skill_manager",
+    "skills_hub",
+    "todo",
+    "kanban",
+}
+
+_HARD_BLOCKED_PREFIXES = (
+    OWN_TOOL_PREFIX,
+    "browser_",
+    "write_",
+    "delete_",
+    "remove_",
+    "create_",
+    "update_",
+    "send_",
+    "post_",
+    "exec_",
+    "run_",
+    "kill_",
+    "install_",
+    "uninstall_",
+)
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            return {}
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+
+def is_safe_readonly_descriptor(tool: ToolDescriptor) -> bool:
+    name = tool.name.strip()
+    low = name.lower()
+    if not low or low in _HARD_BLOCKED_TOOLS or low.startswith(_HARD_BLOCKED_PREFIXES):
+        return False
+    if low in CORE_READONLY_TOOLS:
+        return True
+    tokens = _tokenize_name(name)
+    if tokens & WRITE_VERBS:
+        return False
+    if tokens & READ_VERBS:
+        return True
+    desc_tokens = _tokenize_name(tool.description)
+    if desc_tokens & WRITE_VERBS:
+        return False
+    return bool(desc_tokens & READ_VERBS)
+
+
+def is_safe_readonly_call(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    allowed_tools: dict[str, ToolDescriptor],
+) -> tuple[bool, str]:
+    low = (tool_name or "").strip().lower()
+    if not low:
+        return False, "empty_tool_name"
+    if low in _HARD_BLOCKED_TOOLS or low.startswith(_HARD_BLOCKED_PREFIXES):
+        return False, f"blocked_tool:{tool_name}"
+    if tool_name not in allowed_tools:
+        return False, f"tool_not_in_readonly_allowlist:{tool_name}"
+
+    if low in _ACTION_GATED_READONLY_TOOLS:
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action not in _ACTION_GATED_READONLY_TOOLS[low]:
+            return False, f"non_readonly_action:{low}:{action or 'missing'}"
+
+    return True, "ok"
+
+
+def select_readonly_tools(tools: list[ToolDescriptor], max_tools: int = 20) -> list[ToolDescriptor]:
+    safe = [t for t in tools if is_safe_readonly_descriptor(t)]
+    by_name = {t.name: t for t in safe}
+    ordered: list[ToolDescriptor] = []
+    seen: set[str] = set()
+
+    for core_name in CORE_READONLY_TOOLS:
+        if core_name in by_name:
+            ordered.append(by_name[core_name])
+            seen.add(core_name)
+
+    for t in sorted(safe, key=lambda x: x.name):
+        if t.name not in seen:
+            ordered.append(t)
+            seen.add(t.name)
+        if len(ordered) >= max_tools:
+            break
+
+    return ordered[:max_tools]
+
+
+def _format_tool_catalog(tools: list[ToolDescriptor]) -> list[dict[str, Any]]:
+    catalog: list[dict[str, Any]] = []
+    for t in tools:
+        props = (t.parameters or {}).get("properties", {}) if isinstance(t.parameters, dict) else {}
+        param_names = list(props.keys())[:8] if isinstance(props, dict) else []
+        desc = " ".join((t.description or "").split())[:160]
+        if t.name.lower() in _ACTION_GATED_READONLY_TOOLS:
+            allowed_acts = ", ".join(sorted(_ACTION_GATED_READONLY_TOOLS[t.name.lower()]))
+            desc = f"[SOMENTE LEITURA: use action em ({allowed_acts})] {desc}"
+        catalog.append({
+            "name": t.name,
+            "params": param_names,
+            "description": desc,
+        })
+    return catalog
+
+
+def _truncate_tool_output(result: Any, max_chars: int = 2400) -> str:
+    if isinstance(result, (dict, list)):
+        text = json.dumps(result, ensure_ascii=False, default=str)
+    else:
+        text = str(result)
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 15] + " ...[truncated]"
+
+
+class ReadOnlyAgentInvestigator:
+    """Multi-step System 2 investigator with strict read-only Hermes tool access."""
+
+    def __init__(
+        self,
+        llm_complete_fn: LLMCompleteFn | None,
+        tool_invoker_fn: ToolInvokerFn | None,
+        tools_provider_fn: ToolsProviderFn | None = None,
+        max_catalog_tools: int = 20,
+    ) -> None:
+        self.llm_complete_fn = llm_complete_fn
+        self.tool_invoker_fn = tool_invoker_fn
+        self.tools_provider_fn = tools_provider_fn
+        self.max_catalog_tools = max_catalog_tools
+
+    def __call__(self, payload: dict[str, Any]) -> InvestigationResult:
+        sig = payload["signal"]
+        matched_loops = payload.get("matched_loops") or []
+        memory_context = str(payload.get("memory_context") or "").strip()
+        max_steps = max(1, min(int(payload.get("max_steps", 5)), 6))
+        timeout_seconds = float(payload.get("timeout_seconds", 90.0))
+        now: datetime = payload.get("now") or datetime.now(timezone.utc)
+
+        fallback_result = InvestigationResult(
+            signal_id=sig.signal_id,
+            loop_id=matched_loops[0].loop_id if matched_loops else None,
+            topic=sig.title or "Atualização",
+            summary=f"{sig.title}: {sig.body[:240]}".strip(": "),
+            facts=[f"Fonte: {sig.source}"],
+            unconfirmed_gaps=[],
+            has_new_info=sig.kind != "loop_due",
+            steps_taken=1,
+        )
+
+        if self.llm_complete_fn is None:
+            return fallback_result
+
+        raw_tools: list[ToolDescriptor] = []
+        if self.tools_provider_fn is not None and self.tool_invoker_fn is not None:
+            try:
+                raw_tools = list(self.tools_provider_fn() or [])
+            except Exception:
+                raw_tools = []
+        readonly_tools = select_readonly_tools(raw_tools, max_tools=self.max_catalog_tools)
+        allowed_map = {t.name: t for t in readonly_tools}
+        catalog = _format_tool_catalog(readonly_tools)
+
+        base_context = {
+            "now": now.isoformat(),
+            "signal": {
+                "signal_id": sig.signal_id,
+                "source": sig.source,
+                "kind": sig.kind,
+                "actor": sig.actor,
+                "title": sig.title,
+                "body": sig.body[:2400],
+                "entities": sig.entities[:10],
+                "url": sig.url,
+            },
+            "matched_loops": [
+                {
+                    "loop_id": lp.loop_id,
+                    "topic": lp.topic,
+                    "kind": lp.kind,
+                    "summary": lp.summary[:400],
+                    "due_at": lp.due_at.isoformat() if lp.due_at else None,
+                    "last_notified_at": lp.last_notified_at.isoformat() if lp.last_notified_at else None,
+                }
+                for lp in matched_loops[:5]
+            ],
+            "memory_context": memory_context[:1500],
+        }
+
+        tool_history: list[dict[str, Any]] = []
+        seen_calls: set[str] = set()
+        started = time.monotonic()
+
+        for step in range(1, max_steps + 1):
+            can_call_tools = (
+                bool(allowed_map)
+                and self.tool_invoker_fn is not None
+                and step < max_steps
+                and (time.monotonic() - started) < (timeout_seconds * 0.85)
+            )
+            prompt = self._build_step_prompt(
+                base_context=base_context,
+                catalog=catalog if can_call_tools else [],
+                tool_history=tool_history,
+                step=step,
+                max_steps=max_steps,
+                can_call_tools=can_call_tools,
+            )
+
+            try:
+                raw = self.llm_complete_fn(prompt)
+            except Exception:
+                return fallback_result
+
+            parsed = _extract_json_object(raw)
+            if not parsed:
+                return fallback_result
+
+            action = str(parsed.get("action") or "").strip().lower()
+            if action == "call_tool" and can_call_tools:
+                tool_name = str(parsed.get("tool") or "").strip()
+                raw_args = parsed.get("args")
+                args = raw_args if isinstance(raw_args, dict) else {}
+                reason = str(parsed.get("reason") or "")[:160]
+
+                call_key = f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}"
+                if call_key in seen_calls:
+                    tool_history.append({
+                        "step": step,
+                        "tool": tool_name,
+                        "args": args,
+                        "error": "duplicate_call_skipped_produce_final_answer",
+                    })
+                    continue
+                seen_calls.add(call_key)
+
+                safe_ok, safe_reason = is_safe_readonly_call(tool_name, args, allowed_map)
+                if not safe_ok:
+                    tool_history.append({
+                        "step": step,
+                        "tool": tool_name,
+                        "args": args,
+                        "error": f"blocked_by_readonly_guard:{safe_reason}",
+                    })
+                    continue
+
+                try:
+                    output = self.tool_invoker_fn(tool_name, args)
+                    tool_history.append({
+                        "step": step,
+                        "tool": tool_name,
+                        "args": args,
+                        "reason": reason,
+                        "output": _truncate_tool_output(output),
+                    })
+                except Exception as exc:
+                    tool_history.append({
+                        "step": step,
+                        "tool": tool_name,
+                        "args": args,
+                        "error": str(exc)[:300],
+                    })
+                continue
+
+            result = self._parse_final_result(
+                parsed=parsed,
+                sig=sig,
+                matched_loops=matched_loops,
+                steps_taken=step,
+            )
+            if result is not None:
+                return result
+            return fallback_result
+
+        return fallback_result
+
+    def _build_step_prompt(
+        self,
+        base_context: dict[str, Any],
+        catalog: list[dict[str, Any]],
+        tool_history: list[dict[str, Any]],
+        step: int,
+        max_steps: int,
+        can_call_tools: bool,
+    ) -> str:
+        header = (
+            "Você é o Investigador System 2 do Living Hermes. Escreva TODA a síntese em português do Brasil (pt-BR), "
+            "em tom natural, conciso, útil e direto — usando APENAS fatos confirmados no sinal, nos fios soltos "
+            "(open loops), no contexto de memória e nos resultados das ferramentas de leitura que você chamou. "
+            "Nunca invente fatos; coloque explicitamente em unconfirmed_gaps o que não pôde ser confirmado. "
+            "Inclua datas, valores, nomes e links concretos quando existirem.\n"
+            "REGRA CRÍTICA para Open Loops vencidos (signal.kind == 'loop_due'): use ferramentas de leitura "
+            "(como web_search, web_extract, session_search ou fact_store) para checar se existe NOVIDADE REAL e "
+            "recente sobre o tópico. Se você pesquisar e NÃO houver novidade relevante em relação ao que o usuário "
+            "já sabe no resumo do loop, defina has_new_info=false e sugira next_check_at para +24h ou +48h para "
+            "NÃO incomodar o usuário à toa.\n"
+        )
+        if can_call_tools:
+            instruction = (
+                f"Passo {step}/{max_steps}. Você tem acesso a ferramentas SOMENTE-LEITURA listadas em available_tools.\n"
+                "Responda APENAS com JSON válido escolhendo UMA das duas opções:\n"
+                '1) Chamar uma ferramenta de leitura: {"action": "call_tool", "tool": "nome_da_tool", "args": {...}, "reason": "motivo curto"}\n'
+                '2) Finalizar a investigação: {"action": "final", "has_new_info": true|false, "topic": "string", '
+                '"summary": "string", "facts": ["..."], "links": [{"label": "...", "url": "..."}], '
+                '"unconfirmed_gaps": ["..."], "recommended_next_step": "string", "opt_out_hint": "string", '
+                '"next_check_at": "ISO-8601 ou null", "has_deadline": true|false, '
+                '"proposed_action": {"category": "...", "tool_name": "...", "target": "...", "args": {...}, "reversible": true, "summary": "..."} ou null}\n\n'
+            )
+        else:
+            instruction = (
+                f"Passo final ({step}/{max_steps}). NÃO chame mais ferramentas. Retorne APENAS o JSON final válido:\n"
+                '{"action": "final", "has_new_info": true|false, "topic": "string", "summary": "string", '
+                '"facts": ["..."], "links": [{"label": "...", "url": "..."}], "unconfirmed_gaps": ["..."], '
+                '"recommended_next_step": "string", "opt_out_hint": "string", "next_check_at": "ISO-8601 ou null", '
+                '"has_deadline": true|false, "proposed_action": {...} ou null}\n\n'
+            )
+
+        body: dict[str, Any] = {
+            **base_context,
+            "tool_results_so_far": tool_history,
+        }
+        if can_call_tools:
+            body["available_tools"] = catalog
+
+        return header + instruction + json.dumps(body, ensure_ascii=False)
+
+    def _parse_final_result(
+        self,
+        parsed: dict[str, Any],
+        sig: Any,
+        matched_loops: list[Any],
+        steps_taken: int,
+    ) -> InvestigationResult | None:
+        if not parsed.get("summary"):
+            return None
+
+        next_check_at = None
+        raw_next = parsed.get("next_check_at")
+        if isinstance(raw_next, str) and raw_next.strip():
+            try:
+                next_check_at = datetime.fromisoformat(raw_next.replace("Z", "+00:00"))
+            except ValueError:
+                next_check_at = None
+
+        proposed_action = None
+        raw_action = parsed.get("proposed_action")
+        if isinstance(raw_action, dict):
+            try:
+                proposed_action = ActionProposal.model_validate(raw_action)
+            except Exception:
+                proposed_action = None
+
+        raw_links = parsed.get("links")
+        links: list[dict[str, str]] = []
+        if isinstance(raw_links, list):
+            for item in raw_links:
+                if isinstance(item, dict) and item.get("url"):
+                    links.append({"label": str(item.get("label") or "Link"), "url": str(item["url"])})
+
+        raw_has_new = parsed.get("has_new_info")
+        has_new_info = True if raw_has_new is None else bool(raw_has_new)
+
+        return InvestigationResult(
+            signal_id=sig.signal_id,
+            loop_id=matched_loops[0].loop_id if matched_loops else None,
+            topic=str(parsed.get("topic") or sig.title or "Atualização"),
+            summary=str(parsed["summary"]),
+            facts=[str(f) for f in (parsed.get("facts") or []) if str(f).strip()],
+            links=links,
+            unconfirmed_gaps=[str(g) for g in (parsed.get("unconfirmed_gaps") or []) if str(g).strip()],
+            recommended_next_step=str(parsed.get("recommended_next_step") or ""),
+            opt_out_hint=str(parsed.get("opt_out_hint") or ""),
+            next_check_at=next_check_at,
+            proposed_action=proposed_action,
+            has_deadline=bool(parsed.get("has_deadline", False)),
+            has_new_info=has_new_info,
+            steps_taken=steps_taken,
+        )

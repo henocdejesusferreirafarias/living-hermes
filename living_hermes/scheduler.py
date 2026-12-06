@@ -20,6 +20,7 @@ from living_hermes.investigator.formatter import render_proactive_message
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
+from living_hermes.memory_bridge.sweeper import MemorySweeper
 from living_hermes.models import ChannelActivity, OpenLoop, PendingApproval, Signal
 from living_hermes.probes.compiler import ProbeCompiler
 from living_hermes.probes.runner import ProbeRunner
@@ -50,6 +51,7 @@ class LivingScheduler:
         router: OmnichannelRouter,
         feedback: FeedbackInterpreter,
         selector: StreamToolSelector | None = None,
+        memory_sweeper: MemorySweeper | None = None,
         max_compiles_per_tick: int = 12,
     ) -> None:
         self.config = config
@@ -69,6 +71,7 @@ class LivingScheduler:
         self.router = router
         self.feedback = feedback
         self.selector = selector
+        self.memory_sweeper = memory_sweeper
         self.max_compiles_per_tick = max_compiles_per_tick
         self.owner_id = f"living-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self._stop_event = threading.Event()
@@ -172,7 +175,13 @@ class LivingScheduler:
                 "loop_id": active_loop.loop_id if active_loop else None,
             }
 
-        if not g1.worth_investigating or g1.urgency in {"ignore", "defer"}:
+        should_check_web_watch = (
+            is_due_loop
+            and active_loop is not None
+            and active_loop.kind in {"web_watch", "price_watch"}
+            and g1.urgency != "ignore"
+        )
+        if not should_check_web_watch and (not g1.worth_investigating or g1.urgency in {"ignore", "defer"}):
             if is_due_loop and active_loop is not None:
                 self._advance_due_loop(active_loop, current)
             return {
@@ -193,6 +202,14 @@ class LivingScheduler:
             self._advance_due_loop(active_loop, current, next_check_at=finding.next_check_at)
         elif finding.next_check_at is not None and active_loop is not None:
             self.loops.snooze_loop(active_loop.loop_id, until=finding.next_check_at, now=current)
+
+        if not finding.has_new_info and finding.proposed_action is None:
+            return {
+                "signal_id": signal.signal_id,
+                "status": "no_new_info",
+                "delivered_to": [],
+                "loop_id": active_loop.loop_id if active_loop else None,
+            }
 
         # Layer 1 — Gate 2 (Policy & Delivery)
         usage = self.repo.get_budget(date_key)
@@ -333,6 +350,14 @@ class LivingScheduler:
                     compile_errors[candidate.name] = str(exc)[:200]
                     continue
 
+            swept_loops: list[str] = []
+            if self.memory_sweeper is not None:
+                try:
+                    swept = self.memory_sweeper.sweep(now=current, force=force_rescan)
+                    swept_loops = [lp.topic for lp in swept]
+                except Exception:
+                    swept_loops = []
+
             tools_by_name = {t.name: t for t in tools}
             probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
             due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in self.loops.get_due_loops(now=current)]
@@ -342,6 +367,7 @@ class LivingScheduler:
                 "capabilities_changed": diff.changed,
                 "compiled_probes": compiled,
                 "paused_probes": diff.paused_probes,
+                "memory_swept_loops": swept_loops,
                 "signals_processed": len(outcomes),
                 "outcomes": outcomes,
             }

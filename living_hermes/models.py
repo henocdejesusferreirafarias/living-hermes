@@ -165,6 +165,7 @@ class InvestigationResult(BaseModel):
     next_check_at: datetime | None = None
     proposed_action: ActionProposal | None = None
     has_deadline: bool = False
+    has_new_info: bool = True
     steps_taken: int = 0
 
 
