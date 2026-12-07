@@ -449,3 +449,70 @@ def test_system2_auto_resolves_completed_open_loop_silently(
     assert sent == []
     updated = repo.get_loop("loop-cron-fix")
     assert updated is not None and updated.status == "resolved"
+
+
+def test_short_acknowledgement_derives_clean_title_and_merges_sequential_turns(
+    repo: StorageRepository,
+):
+    bus = SignalBus(repo)
+    loops = OpenLoopManager(repo)
+    t0 = datetime(2026, 12, 7, 2, 24, tzinfo=timezone.utc)
+
+    # Turn 1: substantive opener
+    s1 = bus.from_conversation_turn(
+        channel_id="desktop:main",
+        platform="desktop",
+        user_text="Excelente! Todos os 20 aprovados e autorizados a receber apresentação.",
+        assistant_text="Combinado. Vou preparar a apresentação comercial para os 20 contatos.",
+        now=t0,
+    )
+    assert s1.metadata["is_short_continuation"] is False
+    g1 = Gate1Decision(
+        creates_or_updates_loop=True,
+        loop_kind="event_prep",
+        worth_investigating=False,
+        relevance=0.8,
+        urgency="defer",
+    )
+    lp1 = loops.create_or_update_from_signal(s1, g1, now=t0)
+
+    # Turn 2 (3 min later, same channel & kind, different wording): must merge into lp1
+    s2 = bus.from_conversation_turn(
+        channel_id="desktop:main",
+        platform="desktop",
+        user_text="Sabe, e se incluíssemos na abordagem que o custo dessa solução é muito menor?",
+        assistant_text="Ótima ideia! Vou incluir esse argumento de custo na abordagem.",
+        now=t0 + timedelta(minutes=3),
+    )
+    lp2 = loops.create_or_update_from_signal(s2, g1, now=t0 + timedelta(minutes=3))
+    assert lp2.loop_id == lp1.loop_id
+
+    # Turn 3 (4 min later, short confirmation): must derive clean title AND merge into lp1
+    s3 = bus.from_conversation_turn(
+        channel_id="desktop:main",
+        platform="desktop",
+        user_text="gostei da ideia. Faremos isso.",
+        assistant_text="Fechado! Incluí o comparativo de custo na proposta comercial.",
+        now=t0 + timedelta(minutes=4),
+    )
+    assert s3.metadata["is_short_continuation"] is True
+    assert s3.title != "gostei da ideia. Faremos isso."
+    assert "comparativo de custo" in s3.title
+    lp3 = loops.create_or_update_from_signal(s3, g1, now=t0 + timedelta(minutes=4))
+    assert lp3.loop_id == lp1.loop_id
+
+    # Turn 4 (bare "Perfeito" in a fresh channel with recent_context only): clean title from recent_context
+    s4 = bus.from_conversation_turn(
+        channel_id="whatsapp:5598",
+        platform="whatsapp",
+        user_text="Perfeito",
+        assistant_text="Combinado!",
+        recent_context="U: Quero acompanhar o edital do DETRAN-MA. | A: Posso monitorar o edital do DETRAN-MA para você.",
+        now=t0 + timedelta(hours=2),
+    )
+    assert s4.metadata["is_short_continuation"] is True
+    assert "DETRAN-MA" in s4.title
+    lp4 = loops.create_or_update_from_signal(s4, g1, now=t0 + timedelta(hours=2))
+    assert lp4.loop_id != lp1.loop_id
+
+    assert len(repo.list_loops(status="open")) == 2

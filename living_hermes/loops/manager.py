@@ -43,13 +43,20 @@ class OpenLoopManager:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [loop for _, loop in scored[:k]]
 
-    def _find_merge_candidate(self, signal: Signal) -> OpenLoop | None:
+    def _find_merge_candidate(
+        self,
+        signal: Signal,
+        target_kind: str = "",
+        now: datetime | None = None,
+        temporal_window_seconds: int = 900,
+    ) -> OpenLoop | None:
         sig_ents = {e.lower() for e in signal.entities}
         sig_toks = _tokens(signal.title)
+        open_loops = self.repo.list_loops(status="open")
         best_score = 0
         best_loop: OpenLoop | None = None
 
-        for loop in self.repo.list_loops(status="open"):
+        for loop in open_loops:
             cand_ents = {e.lower() for e in loop.entities}
             cand_toks = _tokens(loop.topic)
             entity_matches = len(sig_ents & cand_ents) if sig_ents else 0
@@ -60,7 +67,30 @@ class OpenLoopManager:
             if score > best_score:
                 best_score = score
                 best_loop = loop
-        return best_loop
+
+        if best_loop is not None:
+            return best_loop
+
+        # Temporal merge for sequential turns in the same active conversation thread (<= 15 min)
+        if signal.kind == "conversation":
+            current = now or signal.created_at or datetime.now(timezone.utc)
+            is_short = bool(signal.metadata.get("is_short_continuation"))
+            recent_matches: list[OpenLoop] = []
+            for loop in open_loops:
+                if loop.origin_source != signal.source:
+                    continue
+                if loop.origin_channel and signal.channel_id and loop.origin_channel != signal.channel_id:
+                    continue
+                age = abs((current - loop.updated_at).total_seconds())
+                if age > temporal_window_seconds:
+                    continue
+                if is_short or (target_kind and loop.kind == target_kind):
+                    recent_matches.append(loop)
+            if recent_matches:
+                recent_matches.sort(key=lambda lp: lp.updated_at, reverse=True)
+                return recent_matches[0]
+
+        return None
 
     def create_or_update_from_signal(
         self,
@@ -71,7 +101,8 @@ class OpenLoopManager:
         now: datetime | None = None,
     ) -> OpenLoop:
         current = now or datetime.now(timezone.utc)
-        candidate = self._find_merge_candidate(signal)
+        kind = decision.loop_kind if decision.loop_kind != "none" else "follow_up"
+        candidate = self._find_merge_candidate(signal, target_kind=kind, now=current)
         if candidate is not None:
             merged_entities = list(dict.fromkeys([*candidate.entities, *signal.entities]))[:12]
             candidate.entities = merged_entities
@@ -88,7 +119,6 @@ class OpenLoopManager:
             return candidate
 
         loop_hash = hashlib.sha256(f"{signal.source}:{signal.title}:{current.isoformat()}".encode("utf-8")).hexdigest()[:10]
-        kind = decision.loop_kind if decision.loop_kind != "none" else "follow_up"
         default_next = next_check_at or (current + timedelta(hours=24))
         loop = OpenLoop(
             loop_id=f"loop-{loop_hash}",

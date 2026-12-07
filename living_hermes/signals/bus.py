@@ -14,24 +14,95 @@ _REPLY_PREFIX_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_ACK_PHRASE_RE = re.compile(
+    r"^(?:"
+    r"ok|okay|certo|perfeito|beleza|blz|combinado|fechado|show|show de bola|ótimo|otimo|"
+    r"excelente|massa|top|legal|sim|claro|com certeza|entendi|entendido|anotado|valeu|obrigado|obrigada|"
+    r"pode fazer|pode deixar|pode acompanhar|pode mandar|manda ver|manda bala|vamos nessa|bora|"
+    r"gostei(?: da ideia)?|faremos isso|faz sentido|por mim tudo bem|tudo bem|de acordo"
+    r")(?:[\s,.!?;:\-]+(?:"
+    r"ok|certo|perfeito|beleza|combinado|fechado|show|ótimo|otimo|sim|claro|faremos isso|"
+    r"gostei(?: da ideia)?|pode fazer|pode deixar|vamos nessa|bora|obrigado|obrigada|valeu"
+    r"))*[\s,.!?;:\-]*$",
+    re.IGNORECASE,
+)
 
-def _clean_conversation_title(user_text: str) -> str:
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:combinado|perfeito|fechado|certo|beleza|ótimo|otimo|excelente|entendido|anotado|show|claro|sim)"
+    r"[\s,.!?:;\-–—]+",
+    re.IGNORECASE,
+)
+
+
+def is_short_continuation(text: str) -> bool:
+    clean = " ".join((text or "").split()).strip()
+    if not clean:
+        return True
+    if _ACK_PHRASE_RE.match(clean):
+        return True
+    words = re.findall(r"[a-zA-Z0-9À-ÿ]+", clean)
+    return len(words) <= 2 and len(clean) <= 24
+
+
+def _first_substantive_sentence(text: str) -> str:
+    clean = " ".join((text or "").split()).strip()
+    if not clean:
+        return ""
+    # Strip markdown bold/italic markers and leading filler words
+    clean = re.sub(r"[*_`#]+", "", clean).strip()
+    clean = _LEADING_FILLER_RE.sub("", clean).strip()
+    if not clean or is_short_continuation(clean):
+        return ""
+    # Split on sentence boundary if long
+    parts = re.split(r"(?<=[.!?])\s+", clean)
+    for part in parts:
+        cand = _LEADING_FILLER_RE.sub("", part).strip()
+        if cand and not is_short_continuation(cand) and len(cand) >= 12:
+            return cand[:100]
+    return clean[:100]
+
+
+def _extract_topic_from_recent(recent_context: str) -> str:
+    if not recent_context:
+        return ""
+    segments = [s.strip() for s in recent_context.split("|") if s.strip()]
+    for seg in reversed(segments):
+        cleaned = re.sub(r"^[UA]:\s*", "", seg).strip()
+        sent = _first_substantive_sentence(cleaned)
+        if sent:
+            return sent
+    return ""
+
+
+def _clean_conversation_title(
+    user_text: str,
+    assistant_text: str = "",
+    recent_context: str = "",
+) -> tuple[str, bool]:
     raw = (user_text or "").strip()
     if not raw:
-        return "Conversation turn"
+        fallback = _first_substantive_sentence(assistant_text) or _extract_topic_from_recent(recent_context)
+        return (fallback or "Conversation turn")[:100], True
+
     match = _REPLY_PREFIX_RE.match(raw)
     if match:
         quoted = " ".join(match.group(1).split()).strip()
         rest = " ".join(raw[match.end():].split()).strip()
-        # Use user's actual message if substantive; otherwise fall back to cleaned quoted topic
-        if len(rest) >= 12:
-            return rest[:100]
+        short_cont = is_short_continuation(rest)
+        if rest and not short_cont and len(rest) >= 12:
+            return rest[:100], False
         if quoted:
-            return quoted[:100]
+            return quoted[:100], short_cont
         if rest:
-            return rest[:100]
+            return rest[:100], short_cont
+
     first_line = " ".join(raw.splitlines()[0].split()).strip()
-    return (first_line or "Conversation turn")[:100]
+    short_cont = is_short_continuation(raw)
+    if short_cont:
+        derived = _first_substantive_sentence(assistant_text) or _extract_topic_from_recent(recent_context)
+        if derived:
+            return derived[:100], True
+    return (first_line or "Conversation turn")[:100], short_cont
 
 
 class SignalBus:
@@ -64,7 +135,7 @@ class SignalBus:
 
         combined = "\n".join(parts).strip()
         digest = hashlib.sha256(f"{channel_id}:{ts.isoformat()}:{combined}".encode("utf-8")).hexdigest()[:16]
-        title = _clean_conversation_title(user_text)
+        title, short_cont = _clean_conversation_title(user_text, assistant_text, recent_context)
         sig = Signal(
             signal_id=f"conv-{digest}",
             source=f"channel:{platform}",
@@ -74,7 +145,7 @@ class SignalBus:
             title=title,
             body=combined[:3500],
             entities=extract_entities(combined),
-            metadata={"platform": platform},
+            metadata={"platform": platform, "is_short_continuation": short_cont},
             created_at=ts,
         )
         self.repo.save_signal(sig)
