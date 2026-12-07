@@ -98,7 +98,21 @@ class OmnichannelRouter:
         if usage["notifications_sent"] >= cap:
             return []
 
+        strategy = self.config.delivery.routing_strategy
+        is_multi_target = (
+            (urgent and bool(self.config.delivery.urgent_channels))
+            or (strategy == "broadcast" and bool(self.config.delivery.broadcast_channels))
+        )
         targets = self.resolve_target_channels(urgent=urgent)
+        if not is_multi_target:
+            # Build ordered fallback list so if an ephemeral local/desktop session is refused by the
+            # gateway (send_fn returns False), delivery automatically cascades to the next active channel (e.g. WhatsApp).
+            seen_ids = {t.channel_id for t in targets}
+            for ch in self.repo.list_channels():
+                if ch.channel_id not in seen_ids:
+                    targets.append(ch)
+                    seen_ids.add(ch.channel_id)
+
         if self.config.mode == "shadow":
             self.repo.record_shadow_event(
                 event_id=f"shd-{uuid.uuid4().hex[:10]}",
@@ -130,6 +144,8 @@ class OmnichannelRouter:
             res = self.send_fn(ch.channel_id, body, buttons)
             if res is not False:
                 delivered_ids.append(ch.channel_id)
+                if not is_multi_target:
+                    break
 
         if delivered_ids:
             self.repo.increment_budget(date_key, notifications_sent=1)

@@ -326,22 +326,22 @@ def register(ctx: Any) -> None:
             return res is not False
         injector = getattr(ctx, "inject_message", None)
         if callable(injector):
+            if not channel_id or channel_id == "cli":
+                return False
             try:
-                if channel_id and channel_id != "cli":
-                    directive = (
-                        "[Living Hermes — Aviso Proativo]\n"
-                        "Você detectou um evento relevante em background. Comunique ao usuário em português "
-                        "natural, direto e objetivo — como um assistente pessoal atento (sem mencionar "
-                        "'Living Hermes', probes ou JSON interno). Traga os fatos concretos (datas, valores, "
-                        "links), deixe explícito o que não foi possível confirmar e sugira o próximo passo prático. "
-                        "Se precisar confirmar algum detalhe rápido com suas ferramentas ou memória antes de responder, "
-                        "fique à vontade:\n\n"
-                        f"{text}"
-                    )
-                    if injector(directive, role="user", session_key=channel_id):
-                        return True
+                directive = (
+                    "[Living Hermes — Aviso Proativo]\n"
+                    "Você detectou um evento relevante em background. Comunique ao usuário em português "
+                    "natural, direto e objetivo — como um assistente pessoal atento (sem mencionar "
+                    "'Living Hermes', probes ou JSON interno). Traga os fatos concretos (datas, valores, "
+                    "links), deixe explícito o que não foi possível confirmar e sugira o próximo passo prático. "
+                    "Se precisar confirmar algum detalhe rápido com suas ferramentas ou memória antes de responder, "
+                    "fique à vontade:\n\n"
+                    f"{text}"
+                )
+                return bool(injector(directive, role="user", session_key=channel_id))
             except Exception:
-                pass
+                return False
         poster = getattr(ctx, "post_message", None)
         if callable(poster):
             try:

@@ -516,3 +516,38 @@ def test_short_acknowledgement_derives_clean_title_and_merges_sequential_turns(
     assert lp4.loop_id != lp1.loop_id
 
     assert len(repo.list_loops(status="open")) == 2
+
+
+def test_router_last_active_cascades_to_whatsapp_when_desktop_session_refused(
+    repo: StorageRepository,
+):
+    cfg = LivingHermesConfig(mode="live")
+    t0 = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+    # WhatsApp seen earlier; Desktop local session seen most recently
+    repo.touch_channel(
+        ChannelActivity(channel_id="agent:main:whatsapp:dm:5598", platform="whatsapp", last_seen_at=t0)
+    )
+    repo.touch_channel(
+        ChannelActivity(
+            channel_id="agent:main:local:dm:local-ephemeral-123",
+            platform="desktop",
+            last_seen_at=t0 + timedelta(minutes=10),
+        )
+    )
+
+    attempts: list[str] = []
+
+    def send_fn(cid: str, body: str, buttons):
+        attempts.append(cid)
+        if ":local:" in cid:
+            return False  # gateway refuses closed desktop session
+        return True
+
+    router = OmnichannelRouter(cfg, repo, send_fn=send_fn)
+    delivered = router.deliver(topic="Domínio", text="Alerta", urgent=True, now=t0 + timedelta(minutes=20))
+    assert attempts == [
+        "agent:main:local:dm:local-ephemeral-123",
+        "agent:main:whatsapp:dm:5598",
+    ]
+    assert delivered == ["agent:main:whatsapp:dm:5598"]
+    assert repo.get_budget("2026-12-07")["notifications_sent"] == 1
