@@ -335,3 +335,117 @@ def test_background_scheduler_propagates_contextvars_to_worker_thread(
         sched.stop_background(timeout=2.0)
 
     assert observed and observed[0] == "hermes-default-profile"
+
+
+def test_conversation_signal_keeps_full_current_turn_before_recent_context_and_cleans_reply_title(
+    repo: StorageRepository,
+):
+    bus = SignalBus(repo)
+    sig = bus.from_conversation_turn(
+        channel_id="agent:main:whatsapp:dm:5598",
+        platform="whatsapp",
+        user_text=(
+            '[Replying to your previous message: "⚠️ Cron \'HJ Soluções — métricas diárias\' failed: '
+            'execution unverified"] Verifica o que houve com esse cron por favor'
+        ),
+        assistant_text="Já identifiquei o problema e corrigi o cron da HJ Soluções. Está validado e funcionando.",
+        recent_context="U: Conversa anterior longa " + ("sobre outro assunto " * 25),
+    )
+
+    assert not sig.title.startswith("[Replying to")
+    assert "Verifica o que houve com esse cron" in sig.title
+    assert sig.body.startswith("Usuário:")
+    assert "Já identifiquei o problema e corrigi o cron" in sig.body
+
+    # ContextPacker default (4000 chars) must keep the quote, user message, AND Hermes's fix intact
+    packer = ContextPacker()
+    state = packer.pack_gate1(sig, matched_loops=[], user_card="Henoc", preferences=[])
+    snippet = state["signal"]["snippet"]
+    assert "HJ Soluções" in snippet
+    assert "Já identifiquei o problema e corrigi o cron" in snippet
+    assert len(json.dumps(state, ensure_ascii=False)) <= 4000
+
+
+def test_system2_auto_resolves_completed_open_loop_silently(
+    tmp_db: DatabaseManager,
+    repo: StorageRepository,
+):
+    from living_hermes.models import OpenLoop
+
+    cfg = LivingHermesConfig(mode="live")
+    now = datetime(2026, 12, 6, 20, 0, tzinfo=timezone.utc)
+    repo.touch_channel(ChannelActivity(channel_id="whatsapp:5598", platform="whatsapp", last_seen_at=now))
+    repo.upsert_loop(
+        OpenLoop(
+            loop_id="loop-cron-fix",
+            topic="Erro no cron HJ Soluções",
+            kind="deadline",
+            summary="Falha reportada no cron de métricas",
+            entities=["HJ Soluções", "cron"],
+            next_check_at=now - timedelta(minutes=5),
+            expires_at=now + timedelta(days=30),
+            status="open",
+        )
+    )
+
+    sent: list[dict] = []
+
+    def fake_tool_invoker(name: str, args: dict):
+        return {"sessions": [{"snippet": "Já corrigi o cron da HJ Soluções e validei."}]}
+
+    def fake_agent_llm(prompt: str) -> str:
+        if '"tool_results_so_far": []' in prompt:
+            return json.dumps({
+                "action": "call_tool",
+                "tool": "session_search",
+                "args": {"query": "cron HJ Soluções"},
+                "reason": "Verificar se o erro do cron já foi resolvido",
+            })
+        return json.dumps({
+            "action": "final",
+            "has_new_info": False,
+            "resolve_loop": True,
+            "topic": "Erro no cron HJ Soluções",
+            "summary": "Confirmado em sessão anterior que o cron já foi corrigido.",
+            "facts": ["Cron corrigido e validado anteriormente."],
+        })
+
+    class InvestigateDecision:
+        def evaluate_gate1(self, state):
+            return Gate1Decision(
+                creates_or_updates_loop=False,
+                loop_kind="deadline",
+                worth_investigating=True,
+                relevance=0.8,
+                urgency="investigate_now",
+            )
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=True, notification_value=0.9)
+
+    tools = [ToolDescriptor(name="session_search", toolset="sessions", description="Search past sessions")]
+    loops = OpenLoopManager(repo)
+    memory = MemoryBridge(repo, lambda _q: "")
+    agent_step = ReadOnlyAgentInvestigator(fake_agent_llm, fake_tool_invoker, lambda: tools)
+    watcher = CapabilityWatcher(repo, cfg)
+    compiler = ProbeCompiler(repo, lambda _p: "{}", fake_tool_invoker)
+    probe_runner = ProbeRunner(repo, fake_tool_invoker, compiler)
+    bus = SignalBus(repo)
+    packer = ContextPacker(cfg.jev.max_state_chars)
+    gate = PolicyGate(cfg)
+    investigator = HermesInvestigator(cfg, repo, memory, agent_step)
+    executor = ActionExecutor(cfg, repo, fake_tool_invoker)
+    router = OmnichannelRouter(cfg, repo, lambda cid, txt, btns: sent.append({"cid": cid, "txt": txt}))
+    feedback = FeedbackInterpreter(repo, loops, executor)
+
+    sched = LivingScheduler(
+        cfg, tmp_db, repo, watcher, compiler, probe_runner, bus, loops,
+        memory, packer, InvestigateDecision(), gate, investigator, executor, router, feedback,
+    )
+
+    res = sched.run_tick(tools, now=now)
+    assert res["signals_processed"] == 1
+    assert res["outcomes"][0]["status"] == "loop_resolved"
+    assert sent == []
+    updated = repo.get_loop("loop-cron-fix")
+    assert updated is not None and updated.status == "resolved"

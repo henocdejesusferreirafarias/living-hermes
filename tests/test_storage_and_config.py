@@ -16,7 +16,7 @@ from living_hermes.storage.repositories import StorageRepository
 def test_default_config_starts_in_shadow_mode_with_strict_budgets():
     cfg = LivingHermesConfig()
     assert cfg.mode == "shadow"
-    assert cfg.jev.max_state_chars == 1500
+    assert cfg.jev.max_state_chars == 4000
     assert cfg.budgets.max_jev_calls_per_day == 500
     assert cfg.budgets.max_investigations_per_day == 25
     assert cfg.budgets.max_notifications_per_day == 8

@@ -215,7 +215,16 @@ class LivingScheduler:
                 self._advance_due_loop(active_loop, current)
             return {"signal_id": signal.signal_id, "status": "investigation_budget_exhausted"}
 
-        if is_due_loop and active_loop is not None:
+        if finding.resolve_loop and active_loop is not None:
+            self.loops.resolve_loop(active_loop.loop_id, now=current)
+            if not finding.has_new_info and finding.proposed_action is None:
+                return {
+                    "signal_id": signal.signal_id,
+                    "status": "loop_resolved",
+                    "delivered_to": [],
+                    "loop_id": active_loop.loop_id,
+                }
+        elif is_due_loop and active_loop is not None:
             self._advance_due_loop(active_loop, current, next_check_at=finding.next_check_at)
         elif finding.next_check_at is not None and active_loop is not None:
             self.loops.snooze_loop(active_loop.loop_id, until=finding.next_check_at, now=current)

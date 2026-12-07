@@ -371,14 +371,16 @@ class ReadOnlyAgentInvestigator:
             "(como web_search, web_extract, session_search ou fact_store) para checar se existe NOVIDADE REAL e "
             "recente sobre o tópico. Se você pesquisar e NÃO houver novidade relevante em relação ao que o usuário "
             "já sabe no resumo do loop, defina has_new_info=false e sugira next_check_at para +24h ou +48h para "
-            "NÃO incomodar o usuário à toa.\n"
+            "NÃO incomodar o usuário à toa. Se você confirmar (via session_search, fact_store, e-mail ou web) que "
+            "a pendência ou problema do Open Loop JÁ FOI RESOLVIDA ou concluída, defina resolve_loop=true e "
+            "has_new_info=false para encerrar o loop silenciosamente.\n"
         )
         if can_call_tools:
             instruction = (
                 f"Passo {step}/{max_steps}. Você tem acesso a ferramentas SOMENTE-LEITURA listadas em available_tools.\n"
                 "Responda APENAS com JSON válido escolhendo UMA das duas opções:\n"
                 '1) Chamar uma ferramenta de leitura: {"action": "call_tool", "tool": "nome_da_tool", "args": {...}, "reason": "motivo curto"}\n'
-                '2) Finalizar a investigação: {"action": "final", "has_new_info": true|false, "topic": "string", '
+                '2) Finalizar a investigação: {"action": "final", "has_new_info": true|false, "resolve_loop": true|false, "topic": "string", '
                 '"summary": "string", "facts": ["..."], "links": [{"label": "...", "url": "..."}], '
                 '"unconfirmed_gaps": ["..."], "recommended_next_step": "string", "opt_out_hint": "string", '
                 '"next_check_at": "ISO-8601 ou null", "has_deadline": true|false, '
@@ -387,7 +389,7 @@ class ReadOnlyAgentInvestigator:
         else:
             instruction = (
                 f"Passo final ({step}/{max_steps}). NÃO chame mais ferramentas. Retorne APENAS o JSON final válido:\n"
-                '{"action": "final", "has_new_info": true|false, "topic": "string", "summary": "string", '
+                '{"action": "final", "has_new_info": true|false, "resolve_loop": true|false, "topic": "string", "summary": "string", '
                 '"facts": ["..."], "links": [{"label": "...", "url": "..."}], "unconfirmed_gaps": ["..."], '
                 '"recommended_next_step": "string", "opt_out_hint": "string", "next_check_at": "ISO-8601 ou null", '
                 '"has_deadline": true|false, "proposed_action": {...} ou null}\n\n'
@@ -452,5 +454,6 @@ class ReadOnlyAgentInvestigator:
             proposed_action=proposed_action,
             has_deadline=bool(parsed.get("has_deadline", False)),
             has_new_info=has_new_info,
+            resolve_loop=bool(parsed.get("resolve_loop", False)),
             steps_taken=steps_taken,
         )

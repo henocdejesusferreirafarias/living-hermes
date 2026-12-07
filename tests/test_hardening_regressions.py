@@ -579,7 +579,7 @@ def test_post_llm_call_includes_two_turn_sliding_window_for_short_confirmations(
     )
     assert "DETRAN-MA" in recent
     assert "system prompt" not in recent
-    assert len(recent) <= 260
+    assert len(recent) <= 1200
 
 
 def test_post_llm_call_skips_duplicate_loop_when_hermes_schedules_cronjob(tmp_path: Path):

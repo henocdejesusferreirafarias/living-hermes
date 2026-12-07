@@ -51,5 +51,5 @@ config_schema:
     description: "Outbound channel routing strategy: 'last_active', 'pinned', or 'broadcast'."
   jev_max_state_chars:
     type: int
-    default: 1500
+    default: 4000
     description: "Hard character cap enforced by ContextPacker on every Jev System One payload."

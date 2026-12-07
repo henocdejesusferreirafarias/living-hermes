@@ -32,7 +32,7 @@ def _match_preferences(preferences: list[PreferenceRule], haystack: str, max_rul
 class ContextPacker:
     """Packs compact, deterministically-bounded state dicts for Jev's small context window."""
 
-    def __init__(self, max_state_chars: int = 1500) -> None:
+    def __init__(self, max_state_chars: int = 4000) -> None:
         self.max_state_chars = max_state_chars
 
     def _size(self, state: dict[str, Any]) -> int:
@@ -134,6 +134,7 @@ class ContextPacker:
             )
             for lp in matched_loops[:5]
         ]
+        snippet_cap = max(320, self.max_state_chars - 1200)
         state: dict[str, Any] = {
             "signal": {
                 "src": _clip(signal.source, 32),
@@ -141,7 +142,7 @@ class ContextPacker:
                 "ts": signal.created_at.strftime("%Y-%m-%dT%H:%M"),
                 "actor": _clip(signal.actor, 48),
                 "title": _clip(signal.title, 100),
-                "snippet": _clip(signal.body, 320),
+                "snippet": _clip(signal.body, snippet_cap),
                 "entities": [_clip(e, 28) for e in signal.entities[:5]],
             },
             "matched_loops": loop_lines,

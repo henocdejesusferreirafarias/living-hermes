@@ -30,7 +30,7 @@ class AutonomyConfig(BaseModel):
 class JevConfig(BaseModel):
     enabled: bool = True
     api_key_env: str = "TYPESAFE_API_KEY"
-    max_state_chars: int = Field(default=1500, ge=400, le=8000)
+    max_state_chars: int = Field(default=4000, ge=400, le=16000)
     timeout_seconds: float = Field(default=8.0, gt=0.5, le=60.0)
     circuit_breaker_threshold: int = Field(default=3, ge=1)
     circuit_breaker_cooldown_seconds: int = Field(default=300, ge=30)

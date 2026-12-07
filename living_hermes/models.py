@@ -166,6 +166,7 @@ class InvestigationResult(BaseModel):
     proposed_action: ActionProposal | None = None
     has_deadline: bool = False
     has_new_info: bool = True
+    resolve_loop: bool = False
     steps_taken: int = 0
 
 

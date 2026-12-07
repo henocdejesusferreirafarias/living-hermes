@@ -140,7 +140,7 @@ def _extract_recent_turns(
     history: Any,
     current_user_text: str,
     max_messages: int = 4,
-    max_chars: int = 260,
+    max_chars: int = 1200,
 ) -> str:
     """Build a compact deterministic 2-turn sliding window from Hermes conversation_history."""
     if not isinstance(history, list) or not history:
@@ -176,7 +176,7 @@ def _extract_recent_turns(
     tail = cleaned[-max_messages:]
     if not tail:
         return ""
-    per_msg = max(35, (max_chars // len(tail)) - 6)
+    per_msg = max(120, (max_chars // len(tail)) - 6)
     formatted = [
         f"{'U' if r == 'user' else 'A'}: {t[:per_msg]}"
         for r, t in tail
