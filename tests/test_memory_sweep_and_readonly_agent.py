@@ -551,3 +551,144 @@ def test_router_last_active_cascades_to_whatsapp_when_desktop_session_refused(
     ]
     assert delivered == ["agent:main:whatsapp:dm:5598"]
     assert repo.get_budget("2026-12-07")["notifications_sent"] == 1
+
+
+def test_router_strict_pinned_never_falls_back_to_desktop_and_loads_from_flat_config(
+    repo: StorageRepository,
+):
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("living_hermes_pinned_cfg", root / "__init__.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FlatCfgCtx:
+        def get_config(self, key, default=None):
+            return {
+                "mode": "live",
+                "routing_strategy": "pinned",
+                "pinned_channel": "agent:main:whatsapp:dm:559888103530",
+            }.get(key, default)
+
+    cfg = mod._load_config(FlatCfgCtx())
+    assert cfg.delivery.routing_strategy == "pinned"
+    assert cfg.delivery.pinned_channel == "agent:main:whatsapp:dm:559888103530"
+
+    t0 = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+    repo.touch_channel(
+        ChannelActivity(channel_id="agent:main:local:dm:desktop-live", platform="desktop", last_seen_at=t0)
+    )
+    attempts: list[str] = []
+
+    def fail_send(cid: str, body: str, buttons):
+        attempts.append(cid)
+        return False
+
+    router = OmnichannelRouter(cfg, repo, send_fn=fail_send)
+    delivered = router.deliver(topic="Teste", text="Oi", urgent=True, now=t0)
+    assert attempts == ["agent:main:whatsapp:dm:559888103530"]
+    assert delivered == []
+
+
+def test_match_top_k_ignores_unrelated_loops_with_zero_overlap(repo: StorageRepository):
+    from living_hermes.models import OpenLoop
+
+    now = datetime(2026, 12, 8, 0, 26, tzinfo=timezone.utc)
+    repo.upsert_loop(
+        OpenLoop(
+            loop_id="loop-cron",
+            topic="Cron HJ Soluções métricas diárias",
+            kind="deadline",
+            summary="Erro no cron de prospecção",
+            entities=["HJ Soluções", "cron"],
+            due_at=now + timedelta(hours=2),
+            status="open",
+        )
+    )
+    loops = OpenLoopManager(repo)
+    spotify_sig = Signal(
+        signal_id="sig-spot-1",
+        source="probe:gmail",
+        kind="email",
+        actor="Spotify <no-reply@spotify.com>",
+        title="Novo login no Spotify",
+        body="Detectamos um novo login na sua conta do Spotify.",
+        entities=["spotify.com"],
+        created_at=now,
+    )
+    assert loops.match_top_k(spotify_sig, k=5, now=now) == []
+
+
+def test_coalesce_spotify_login_and_otp_and_filter_standalone_otp(
+    tmp_db: DatabaseManager,
+    repo: StorageRepository,
+):
+    from living_hermes.scheduler import _coalesce_probe_signals, _is_standalone_otp_signal
+
+    now = datetime(2026, 12, 8, 0, 26, tzinfo=timezone.utc)
+    otp_sig = Signal(
+        signal_id="sig-otp",
+        source="probe:gmail",
+        kind="email",
+        actor="Spotify <no-reply@alerts.spotify.com>",
+        title="447206 – Seu código de login do Spotify",
+        body="Use este código de login de uso único em até 20 minutos.",
+        entities=["alerts.spotify.com"],
+        created_at=now,
+    )
+    login_sig = Signal(
+        signal_id="sig-login",
+        source="probe:gmail",
+        kind="email",
+        actor="Spotify <no-reply@spotify.com>",
+        title="Novo login no Spotify",
+        body="Detectamos um novo login no Brasil às 21h24.",
+        entities=["spotify.com"],
+        created_at=now,
+    )
+
+    assert _is_standalone_otp_signal(otp_sig) is True
+    assert _is_standalone_otp_signal(login_sig) is False
+
+    # When both arrive in the same tick, coalesce into 1 signal led by the real login alert
+    coalesced = _coalesce_probe_signals([otp_sig, login_sig])
+    assert len(coalesced) == 1
+    assert coalesced[0].title.startswith("Novo login no Spotify")
+    assert "+1 relacionado" in coalesced[0].title
+    assert "447206" in coalesced[0].body
+    assert _is_standalone_otp_signal(coalesced[0]) is False
+
+    # Standalone OTP in scheduler.process_signal must be skipped with 0 Jev calls
+    cfg = LivingHermesConfig(mode="live")
+    jev_calls = {"n": 0}
+
+    class CountingDecision:
+        def evaluate_gate1(self, state):
+            jev_calls["n"] += 1
+            return Gate1Decision(creates_or_updates_loop=False, worth_investigating=True, relevance=0.9, urgency="urgent_interrupt")
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=True, notification_value=0.9)
+
+    loops = OpenLoopManager(repo)
+    memory = MemoryBridge(repo, lambda _q: "")
+    watcher = CapabilityWatcher(repo, cfg)
+    compiler = ProbeCompiler(repo, lambda _p: "{}", lambda _n, _a: {})
+    probe_runner = ProbeRunner(repo, lambda _n, _a: {}, compiler)
+    bus = SignalBus(repo)
+    packer = ContextPacker(cfg.jev.max_state_chars)
+    gate = PolicyGate(cfg)
+    investigator = HermesInvestigator(cfg, repo, memory, ReadOnlyAgentInvestigator(None, None))
+    executor = ActionExecutor(cfg, repo, lambda _n, _a: {})
+    router = OmnichannelRouter(cfg, repo, lambda *_a: True)
+    feedback = FeedbackInterpreter(repo, loops, executor)
+
+    sched = LivingScheduler(
+        cfg, tmp_db, repo, watcher, compiler, probe_runner, bus, loops,
+        memory, packer, CountingDecision(), gate, investigator, executor, router, feedback,
+    )
+    out = sched.process_signal(otp_sig, now=now)
+    assert out["status"] == "ignore_otp"
+    assert jev_calls["n"] == 0

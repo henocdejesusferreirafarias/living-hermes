@@ -49,6 +49,10 @@ config_schema:
     type: str
     default: "last_active"
     description: "Outbound channel routing strategy: 'last_active', 'pinned', or 'broadcast'."
+  pinned_channel:
+    type: str
+    default: ""
+    description: "Exact gateway session key to pin all proactive notifications to when routing_strategy is 'pinned'."
   jev_max_state_chars:
     type: int
     default: 4000

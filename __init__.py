@@ -66,6 +66,7 @@ def _load_config(ctx: Any) -> LivingHermesConfig:
                 "capability_scan_interval_seconds",
                 "timezone",
                 "routing_strategy",
+                "pinned_channel",
                 "jev_max_state_chars",
                 "whitelisted_probe_tools",
                 "jev",
@@ -79,12 +80,15 @@ def _load_config(ctx: Any) -> LivingHermesConfig:
             raw = extracted if extracted else None
     if isinstance(raw, dict):
         normalized = dict(raw)
-        if "timezone" in normalized or "routing_strategy" in normalized:
+        if "timezone" in normalized or "routing_strategy" in normalized or "pinned_channel" in normalized:
             delivery = dict(normalized.get("delivery") or {})
             if "timezone" in normalized and "timezone" not in delivery:
                 delivery["timezone"] = normalized.pop("timezone")
             if "routing_strategy" in normalized and "routing_strategy" not in delivery:
                 delivery["routing_strategy"] = normalized.pop("routing_strategy")
+            if "pinned_channel" in normalized and "pinned_channel" not in delivery:
+                pinned_val = str(normalized.pop("pinned_channel") or "").strip()
+                delivery["pinned_channel"] = pinned_val or None
             normalized["delivery"] = delivery
         if "jev_max_state_chars" in normalized:
             jev = dict(normalized.get("jev") or {})

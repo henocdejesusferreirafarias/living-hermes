@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextvars
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 import os
+import re
 import threading
 from typing import Any, Callable
 import uuid
@@ -32,6 +34,106 @@ from living_hermes.storage.repositories import StorageRepository
 
 
 logger = logging.getLogger("living_hermes.scheduler")
+
+_EMAIL_DOMAIN_RE = re.compile(r"@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
+_OTP_PATTERN_RE = re.compile(
+    r"(?:c[oó]digo\s+de\s+(?:login|verifica[cç][aã]o|acesso|seguran[cç]a|uso\s+[uú]nico)"
+    r"|(?:login|verification|security|one[\s-]?time|pass)\s*code"
+    r"|\botp\b|\b2fa\b)",
+    re.IGNORECASE,
+)
+_REAL_SECURITY_EVENT_RE = re.compile(
+    r"(?:novo\s+login|new\s+(?:login|sign[\s-]?in)|acesso\s+detectado|senha\s+alterada"
+    r"|password\s+changed|unauthorized|suspicious\s+activity|conta\s+bloqueada)",
+    re.IGNORECASE,
+)
+
+
+def _extract_brand_key(signal: Signal) -> str:
+    actor = (signal.actor or "").strip()
+    m = _EMAIL_DOMAIN_RE.search(actor)
+    if m:
+        host = m.group(1).lower().strip(".")
+        parts = host.split(".")
+        if len(parts) >= 3 and parts[-2] in {"com", "org", "net", "gov", "edu", "co"} and len(parts[-1]) == 2:
+            return ".".join(parts[-3:])
+        if len(parts) >= 2:
+            return ".".join(parts[-2:])
+        return host
+    clean_actor = re.sub(r"[^a-z0-9]+", " ", actor.lower()).strip()
+    return clean_actor[:40] if clean_actor else ""
+
+
+def _is_standalone_otp_signal(signal: Signal) -> bool:
+    if signal.kind != "email":
+        return False
+    if int(signal.metadata.get("coalesced_count", 1)) > 1:
+        return False
+    haystack = f"{signal.title} {signal.body[:400]}"
+    if not _OTP_PATTERN_RE.search(haystack):
+        return False
+    if _REAL_SECURITY_EVENT_RE.search(haystack):
+        return False
+    return True
+
+
+def _coalesce_probe_signals(signals: list[Signal]) -> list[Signal]:
+    """Merge correlated same-tick probe signals (e.g. Spotify login + OTP) into 1 signal."""
+    if len(signals) <= 1:
+        return signals
+    grouped: dict[tuple[str, str], list[Signal]] = {}
+    order: list[tuple[str, str]] = []
+    passthrough: list[Signal] = []
+
+    for sig in signals:
+        brand = _extract_brand_key(sig)
+        if not brand or sig.kind not in {"email", "calendar", "repo", "tasks", "feed"}:
+            passthrough.append(sig)
+            continue
+        key = (sig.kind, brand)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(sig)
+
+    merged_out: list[Signal] = []
+    for key in order:
+        bucket = grouped[key]
+        if len(bucket) == 1:
+            merged_out.append(bucket[0])
+            continue
+        # Prioritize non-OTP signal as primary so e.g. "Novo login no Spotify" leads over the OTP code
+        bucket_sorted = sorted(bucket, key=lambda s: (1 if _is_standalone_otp_signal(s) else 0))
+        primary = bucket_sorted[0]
+        extra = len(bucket_sorted) - 1
+        combined_parts = [
+            f"[Evento {idx}] {s.title} (de {s.actor or s.source}): {s.body[:800]}"
+            for idx, s in enumerate(bucket_sorted, start=1)
+        ]
+        merged_entities = list(dict.fromkeys(e for s in bucket_sorted for e in s.entities))[:12]
+        digest = hashlib.sha256(
+            "|".join(s.signal_id for s in bucket_sorted).encode("utf-8")
+        ).hexdigest()[:16]
+        merged_out.append(
+            Signal(
+                signal_id=f"coal-{digest}",
+                source=primary.source,
+                kind=primary.kind,
+                channel_id=primary.channel_id,
+                actor=primary.actor,
+                title=f"{primary.title} (+{extra} relacionado{'s' if extra > 1 else ''})"[:120],
+                body="\n\n".join(combined_parts)[:3500],
+                url=primary.url,
+                entities=merged_entities,
+                metadata={
+                    **primary.metadata,
+                    "coalesced_count": len(bucket_sorted),
+                    "coalesced_signal_ids": [s.signal_id for s in bucket_sorted],
+                },
+                created_at=primary.created_at,
+            )
+        )
+    return [*merged_out, *passthrough]
 
 
 class LivingScheduler:
@@ -161,6 +263,10 @@ class LivingScheduler:
 
         is_due_loop = signal.kind == "loop_due" and bool(signal.metadata.get("loop_id"))
         due_loop = self.repo.get_loop(str(signal.metadata["loop_id"])) if is_due_loop else None
+
+        if _is_standalone_otp_signal(signal):
+            self.repo.save_signal(signal, status="ignore_otp")
+            return {"signal_id": signal.signal_id, "status": "ignore_otp"}
 
         if self.repo.get_budget(date_key)["jev_calls"] >= self.config.budgets.max_jev_calls_per_day:
             if due_loop is not None:
@@ -386,7 +492,8 @@ class LivingScheduler:
                     swept_loops = []
 
             tools_by_name = {t.name: t for t in tools}
-            probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
+            raw_probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
+            probe_signals = _coalesce_probe_signals(raw_probe_signals)
             due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in self.loops.get_due_loops(now=current)]
 
             outcomes = [self.process_signal(sig, now=current) for sig in [*probe_signals, *due_signals]]

@@ -103,10 +103,11 @@ class OmnichannelRouter:
             (urgent and bool(self.config.delivery.urgent_channels))
             or (strategy == "broadcast" and bool(self.config.delivery.broadcast_channels))
         )
+        is_strict_pinned = strategy == "pinned" and bool(self.config.delivery.pinned_channel)
         targets = self.resolve_target_channels(urgent=urgent)
-        if not is_multi_target:
-            # Build ordered fallback list so if an ephemeral local/desktop session is refused by the
-            # gateway (send_fn returns False), delivery automatically cascades to the next active channel (e.g. WhatsApp).
+        if not is_multi_target and not is_strict_pinned:
+            # Build ordered fallback list for last_active mode so if an ephemeral local/desktop session is refused
+            # by the gateway (send_fn returns False), delivery automatically cascades to the next active channel.
             seen_ids = {t.channel_id for t in targets}
             for ch in self.repo.list_channels():
                 if ch.channel_id not in seen_ids:

@@ -32,6 +32,8 @@ class OpenLoopManager:
             loop_tokens = _tokens(f"{loop.topic} {loop.summary}")
             entity_overlap = len(sig_entities & loop_entities) * 3.0
             token_overlap = len(sig_tokens & loop_tokens) * 1.0
+            if entity_overlap == 0.0 and token_overlap == 0.0:
+                continue
             urgency_bonus = 0.0
             if loop.due_at is not None:
                 days_left = (loop.due_at - current).total_seconds() / 86400.0
