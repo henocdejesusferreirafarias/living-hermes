@@ -692,3 +692,62 @@ def test_coalesce_spotify_login_and_otp_and_filter_standalone_otp(
     out = sched.process_signal(otp_sig, now=now)
     assert out["status"] == "ignore_otp"
     assert jev_calls["n"] == 0
+
+
+def test_stale_non_watch_loop_auto_expires_after_two_deferred_checks(
+    tmp_db: DatabaseManager,
+    repo: StorageRepository,
+):
+    from living_hermes.models import OpenLoop
+
+    cfg = LivingHermesConfig(mode="live")
+    t0 = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+    repo.upsert_loop(
+        OpenLoop(
+            loop_id="loop-stale-1",
+            topic="Perfeito",
+            kind="follow_up",
+            summary="Turno antigo sem pendência real",
+            next_check_at=t0 - timedelta(minutes=5),
+            expires_at=t0 + timedelta(days=90),
+            status="open",
+            check_count=1,
+        )
+    )
+
+    class DeferDecision:
+        def evaluate_gate1(self, state):
+            return Gate1Decision(
+                creates_or_updates_loop=False,
+                loop_kind="follow_up",
+                worth_investigating=False,
+                relevance=0.3,
+                urgency="defer",
+            )
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=False, notification_value=0.1)
+
+    loops = OpenLoopManager(repo)
+    memory = MemoryBridge(repo, lambda _q: "")
+    watcher = CapabilityWatcher(repo, cfg)
+    compiler = ProbeCompiler(repo, lambda _p: "{}", lambda _n, _a: {})
+    probe_runner = ProbeRunner(repo, lambda _n, _a: {}, compiler)
+    bus = SignalBus(repo)
+    packer = ContextPacker(cfg.jev.max_state_chars)
+    gate = PolicyGate(cfg)
+    investigator = HermesInvestigator(cfg, repo, memory, ReadOnlyAgentInvestigator(None, None))
+    executor = ActionExecutor(cfg, repo, lambda _n, _a: {})
+    router = OmnichannelRouter(cfg, repo, lambda *_a: True)
+    feedback = FeedbackInterpreter(repo, loops, executor)
+
+    sched = LivingScheduler(
+        cfg, tmp_db, repo, watcher, compiler, probe_runner, bus, loops,
+        memory, packer, DeferDecision(), gate, investigator, executor, router, feedback,
+    )
+
+    res = sched.run_tick([], now=t0)
+    assert res["signals_processed"] == 1
+    assert res["outcomes"][0]["status"] == "loop_expired_stale"
+    updated = repo.get_loop("loop-stale-1")
+    assert updated is not None and updated.status == "expired"

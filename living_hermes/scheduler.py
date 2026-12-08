@@ -305,11 +305,22 @@ class LivingScheduler:
             and g1.urgency != "ignore"
         )
         if not should_check_web_watch and (not g1.worth_investigating or g1.urgency in {"ignore", "defer"}):
+            final_status: str = g1.urgency
             if is_due_loop and active_loop is not None:
                 self._advance_due_loop(active_loop, current)
+                has_future_due = active_loop.due_at is not None and active_loop.due_at > current
+                if (
+                    active_loop.kind not in {"web_watch", "price_watch"}
+                    and active_loop.check_count >= 2
+                    and not has_future_due
+                ):
+                    active_loop.status = "expired"
+                    active_loop.updated_at = current
+                    self.repo.upsert_loop(active_loop)
+                    final_status = "loop_expired_stale"
             return {
                 "signal_id": signal.signal_id,
-                "status": g1.urgency,
+                "status": final_status,
                 "loop_id": active_loop.loop_id if active_loop else None,
             }
 
