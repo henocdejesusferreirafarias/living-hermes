@@ -42,3 +42,14 @@ Para Holographic com escopo de perfil e banco padrão, o plugin pode ler `memory
 A varredura diária lê até 10.000 caracteres de cada arquivo e 11.800 dos fatos mais recentes (até 500 registros acima ou no limite de confiança). O conteúdo selecionado pode seguir para o modelo configurado no Hermes. Com o mesmo hash, a etapa de extração é pulada. Os registros de log `living_hermes.memory` indicam a fonte e a quantidade de resultados sem incluir o texto das consultas ou dos fatos.
 
 Para verificar a integração, procure `memory query` nos logs após uma investigação. `source=fact_store` indica que o provedor retornou fatos. `source=sqlite` indica uso da busca local. `source=none` ainda permite contexto dos arquivos nativos. O espelhamento de novas adições no Holographic não importa o histórico anterior.
+
+## Retomadas e aprovações
+
+O Living Hermes agrupa até oito turnos do mesmo canal para planejar em segundo plano, a partir de 45 segundos após o primeiro turno. O modelo configurado pelo Hermes recebe os trechos recentes e as intenções ativas daquele canal. Pode propor até três retomadas por lote, ajustar horários, cancelar ou ficar em silêncio. A janela máxima é de 90 dias. A verificação acontece no próximo ciclo disponível e respeita o horário de silêncio. Para compromissos com hora exata use o cron do Hermes.
+
+Antes de falar, o agente reavalia as conversas recentes e as memórias relevantes. Uma retomada social pode fazer uma pergunta sem notícia externa. Uma investigação usa as ferramentas de leitura e só comunica novidades. A entrega encerra a intenção. A fila e os horários sobrevivem ao reinício. O limite padrão de `budgets.max_planning_calls_per_day` é 24 chamadas por dia UTC, compartilhadas entre planejamento e reavaliação. Zero desativa ambos. As investigações e notificações mantêm seus próprios limites. No modo shadow as retomadas simuladas também são encerradas.
+
+- `/living loops` mostra IDs e horários locais. Use `/living resolve loop-ID` para encerrar ou `/living mute loop-ID` para silenciar o tema. Com mais de uma pendência, “já resolvi” pede identificação.
+- Aprovações expiram em 24 horas. Confirme no canal de entrega com `pode fazer apr-ID` ou `/living approve apr-ID`. Recuse com `cancelar apr-ID` ou `/living reject apr-ID`. Uma resposta sem ID não executa ações.
+- O identificador do canal protege contra respostas em outro chat. Não distingue pessoas no mesmo grupo. Use um canal privado para aprovações.
+- O registro da aprovação é consumido antes da execução para impedir repetição. Se houver falha, confira `/living audit` antes de solicitar nova tentativa.

@@ -28,6 +28,10 @@ class OpenLoopManager:
 
         scored: list[tuple[float, OpenLoop]] = []
         for loop in open_loops:
+            if loop.origin_source == "initiative" or (
+                signal.channel_id and loop.origin_channel and signal.channel_id != loop.origin_channel
+            ):
+                continue
             loop_entities = {e.lower() for e in loop.entities}
             loop_tokens = _tokens(f"{loop.topic} {loop.summary}")
             entity_overlap = len(sig_entities & loop_entities) * 3.0
@@ -57,8 +61,13 @@ class OpenLoopManager:
         open_loops = self.repo.list_loops(status="open")
         best_score = 0
         best_loop: OpenLoop | None = None
+        tied = False
 
         for loop in open_loops:
+            if loop.origin_source == "initiative" or (
+                signal.channel_id and loop.origin_channel and signal.channel_id != loop.origin_channel
+            ):
+                continue
             cand_ents = {e.lower() for e in loop.entities}
             cand_toks = _tokens(loop.topic)
             entity_matches = len(sig_ents & cand_ents) if sig_ents else 0
@@ -69,9 +78,12 @@ class OpenLoopManager:
             if score > best_score:
                 best_score = score
                 best_loop = loop
+                tied = False
+            elif score == best_score:
+                tied = True
 
         if best_loop is not None:
-            return best_loop
+            return None if tied else best_loop
 
         # Temporal merge for sequential turns in the same active conversation thread (<= 15 min)
         if signal.kind == "conversation":
@@ -86,10 +98,12 @@ class OpenLoopManager:
                 age = abs((current - loop.updated_at).total_seconds())
                 if age > temporal_window_seconds:
                     continue
-                if is_short or (target_kind and loop.kind == target_kind):
+                continuation = re.match(
+                    r"(?i)^(sabe, |e se |também |além disso)", signal.body.removeprefix("Usuário: ")
+                )
+                if is_short or (target_kind and loop.kind == target_kind and continuation):
                     recent_matches.append(loop)
-            if recent_matches:
-                recent_matches.sort(key=lambda lp: lp.updated_at, reverse=True)
+            if len(recent_matches) == 1:
                 return recent_matches[0]
 
         return None
@@ -153,13 +167,15 @@ class OpenLoopManager:
         return due
 
     def resolve_loop(self, loop_id: str, now: datetime | None = None) -> bool:
-        loop = self.repo.get_loop(loop_id)
-        if loop is None:
-            return False
-        loop.status = "resolved"
-        loop.updated_at = now or datetime.now(timezone.utc)
-        self.repo.upsert_loop(loop)
-        return True
+        current = now or datetime.now(timezone.utc)
+        with self.repo.db.connect() as conn:
+            changed = conn.execute(
+                "UPDATE open_loops SET status='resolved',updated_at=? WHERE loop_id=? AND status='open'",
+                (current.isoformat(), loop_id),
+            )
+            conn.execute("UPDATE pending_approvals SET status='rejected' WHERE loop_id=? AND status='pending'",
+                         (loop_id,))
+            return changed.rowcount == 1
 
     def snooze_loop(self, loop_id: str, until: datetime, now: datetime | None = None) -> bool:
         loop = self.repo.get_loop(loop_id)

@@ -282,6 +282,46 @@ class StorageRepository:
             ).fetchone()
         return self._row_to_approval(row) if row else None
 
+    def in_channel(self, loop, channel):
+        if not channel:
+            return False
+        if loop.origin_channel == channel:
+            return True
+        with self.db.connect() as conn:
+            return bool(conn.execute(
+                "SELECT 1 FROM loop_channels WHERE loop_id=? AND channel_id=?",
+                (loop.loop_id, channel),
+            ).fetchone())
+
+    def record_delivery(self, loop_id, channels, now):
+        with self.db.connect() as conn:
+            conn.executemany("INSERT OR IGNORE INTO loop_channels VALUES (?,?)",
+                             [(loop_id, cid) for cid in channels])
+            conn.execute("UPDATE open_loops SET last_notified_at=?, updated_at=? WHERE loop_id=?",
+                         (now.isoformat(), now.isoformat(), loop_id))
+
+    def decide_approval(self, approval_id, channel, approve, now):
+        """Claim once, including when two gateway callbacks arrive together."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_approvals WHERE approval_id=? AND status='pending'",
+                (approval_id,),
+            ).fetchone()
+            if not row:
+                return None
+            item = self._row_to_approval(row)
+            if item.expires_at and item.expires_at <= now:
+                item.status = "expired"
+            elif not channel or item.channel_id != channel:
+                return None
+            else:
+                item.status = "approved" if approve else "rejected"
+            changed = conn.execute(
+                "UPDATE pending_approvals SET status=? WHERE approval_id=? AND status='pending'",
+                (item.status, approval_id),
+            )
+            return item if changed.rowcount == 1 else None
+
     def list_pending_approvals(self, now: datetime | None = None) -> list[PendingApproval]:
         current = now or datetime.now(timezone.utc)
         active: list[PendingApproval] = []
@@ -298,7 +338,7 @@ class StorageRepository:
                     active.append(apr)
             if expired_ids:
                 conn.executemany(
-                    "UPDATE pending_approvals SET status = 'expired' WHERE approval_id = ?",
+                    "UPDATE pending_approvals SET status = 'expired' WHERE approval_id = ? AND status='pending'",
                     [(aid,) for aid in expired_ids],
                 )
         return active

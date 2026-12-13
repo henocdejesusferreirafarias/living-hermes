@@ -178,6 +178,17 @@ def test_shadow_mode_does_not_persist_armed_pending_approval(tmp_db: DatabaseMan
     assert shadow_events[0]["event_type"] == "approval_request"
     assert shadow_events[0]["metadata"]["approval_id"] is not None
 
+    cfg.mode = "live"
+    sched.router.send_fn = lambda *args: False
+    sched.process_signal(sig, now=now)
+    assert repo.list_pending_approvals(now=now) == []
+    sched.router.send_fn = lambda *args: True
+    sched.process_signal(sig, now=now)
+    pending = repo.list_pending_approvals(now=now)
+    assert len(pending) == 1
+    assert pending[0].channel_id == "telegram:1"
+    assert pending[0].expires_at == now + timedelta(days=1)
+
 
 def test_due_open_loop_advances_and_does_not_retrigger_infinitely(tmp_db: DatabaseManager, repo: StorageRepository):
     cfg = LivingHermesConfig(mode="live")

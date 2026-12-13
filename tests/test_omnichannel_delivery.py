@@ -41,14 +41,14 @@ def test_omnichannel_router_delivers_to_last_active_and_degrades_buttons(repo: S
     assert "pode fazer" in sent[0]["text"].lower()
 
 
-def test_cross_channel_feedback_approves_action_and_mutes_globally(repo: StorageRepository):
+def test_approval_requires_delivery_channel_and_id(repo: StorageRepository):
     executed: list[str] = []
     cfg = LivingHermesConfig(mode="live")
     loops = OpenLoopManager(repo)
     executor = ActionExecutor(cfg, repo, tool_invoker_fn=lambda name, args: executed.append(name) or "done")
     fb = FeedbackInterpreter(repo, loops, executor)
 
-    # Approval created on Telegram, user approves from WhatsApp!
+    # Neither an unrelated channel nor a bare confirmation can approve.
     repo.save_approval(
         PendingApproval(
             approval_id="apr-9",
@@ -61,12 +61,16 @@ def test_cross_channel_feedback_approves_action_and_mutes_globally(repo: Storage
         )
     )
     reply = fb.handle_user_message("whatsapp:55", "whatsapp", "pode fazer")
-    assert reply is not None
+    assert reply is None
+    fb.handle_user_message("whatsapp:55", "whatsapp", "pode fazer apr-9")
+    fb.handle_user_message("telegram:10", "telegram", "pode fazer")
+    assert executed == []
+    fb.handle_user_message("telegram:10", "telegram", "pode fazer apr-9")
     assert executed == ["gmail_create_draft"]
     assert repo.get_approval("apr-9").status == "approved"
 
     # Mute from Discord applies globally
-    repo.upsert_loop(OpenLoop(loop_id="lp-1", topic="Promoção Hostinger", kind="follow_up", summary="Promo"))
+    repo.upsert_loop(OpenLoop(loop_id="lp-1", topic="Promoção Hostinger", origin_channel="discord:7", kind="follow_up", summary="Promo"))
     mute_reply = fb.handle_user_message("discord:7", "discord", "não avisa mais disso")
     assert mute_reply is not None
     assert len(repo.list_preferences()) == 1
@@ -142,10 +146,11 @@ def test_feedback_interpreter_reject_resolve_and_autonomy_upgrade(repo: StorageR
             channel_id="telegram:10",
         )
     )
-    assert fb.handle_user_message("slack:1", "slack", "cancelar") == "Ação apr-rej cancelada."
+    assert fb.handle_user_message("slack:1", "slack", "cancelar apr-rej") != "Ação apr-rej cancelada."
+    assert fb.handle_user_message("telegram:10", "telegram", "cancelar apr-rej") == "Ação apr-rej cancelada."
     assert repo.get_approval("apr-rej").status == "rejected"
 
-    repo.upsert_loop(OpenLoop(loop_id="lp-res", topic="Pagar boleto", kind="deadline", summary="Boleto"))
+    repo.upsert_loop(OpenLoop(loop_id="lp-res", origin_channel="whatsapp:55", topic="Pagar boleto", kind="deadline", summary="Boleto"))
     res_reply = fb.handle_user_message("whatsapp:55", "whatsapp", "já resolvi")
     assert res_reply is not None and "Pagar boleto" in res_reply
     assert repo.get_loop("lp-res").status == "resolved"

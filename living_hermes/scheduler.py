@@ -22,6 +22,7 @@ from living_hermes.delivery.router import OmnichannelRouter
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.formatter import render_proactive_message
 from living_hermes.investigator.runner import HermesInvestigator
+from living_hermes.loops.intentions import Planner
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.memory_bridge.sweeper import MemorySweeper
@@ -160,6 +161,7 @@ class LivingScheduler:
         selector: StreamToolSelector | None = None,
         memory_sweeper: MemorySweeper | None = None,
         max_compiles_per_tick: int = 12,
+        planner: Planner | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -179,6 +181,7 @@ class LivingScheduler:
         self.feedback = feedback
         self.selector = selector
         self.memory_sweeper = memory_sweeper
+        self.planner = planner
         self.max_compiles_per_tick = max_compiles_per_tick
         self.owner_id = f"living-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self._stop_event = threading.Event()
@@ -216,7 +219,7 @@ class LivingScheduler:
                         else:
                             self.run_tick(tools_provider_fn(), owner=self.owner_id)
                     except Exception:
-                        pass
+                        logger.exception("Background tick failed")
                     self._stop_event.wait(timeout=self.config.tick_interval_seconds)
 
             self._bg_thread = threading.Thread(
@@ -264,6 +267,9 @@ class LivingScheduler:
         is_due_loop = signal.kind == "loop_due" and bool(signal.metadata.get("loop_id"))
         due_loop = self.repo.get_loop(str(signal.metadata["loop_id"])) if is_due_loop else None
 
+        if is_due_loop and (not due_loop or due_loop.status != "open" or due_loop.origin_source == "initiative"):
+            return {"signal_id": signal.signal_id, "status": "stale_loop"}
+
         if _is_standalone_otp_signal(signal):
             self.repo.save_signal(signal, status="ignore_otp")
             return {"signal_id": signal.signal_id, "status": "ignore_otp"}
@@ -273,7 +279,7 @@ class LivingScheduler:
                 self._advance_due_loop(due_loop, current)
             return {"signal_id": signal.signal_id, "status": "jev_budget_exhausted"}
 
-        matched_loops = self.loops.match_top_k(signal, k=5, now=current)
+        matched_loops = [due_loop] if due_loop else self.loops.match_top_k(signal, k=5, now=current)
         user_card = self.memory_bridge.get_user_card(max_chars=250, now=current)
         prefs = self.repo.list_preferences()
 
@@ -287,7 +293,7 @@ class LivingScheduler:
         if is_due_loop:
             active_loop = due_loop
         else:
-            active_loop = matched_loops[0] if matched_loops else None
+            active_loop = None
             if g1.creates_or_updates_loop:
                 active_loop = self.loops.create_or_update_from_signal(signal, g1, now=current)
 
@@ -332,6 +338,12 @@ class LivingScheduler:
                 self._advance_due_loop(active_loop, current)
             return {"signal_id": signal.signal_id, "status": "investigation_budget_exhausted"}
 
+        if finding.next_check_at and (not finding.next_check_at.tzinfo or finding.next_check_at <= current):
+            finding.next_check_at = None
+        if active_loop and is_due_loop:
+            latest = self.repo.get_loop(active_loop.loop_id)
+            if not latest or latest.status != "open" or latest.updated_at != active_loop.updated_at:
+                return {"signal_id": signal.signal_id, "status": "stale_loop"}
         if finding.resolve_loop and active_loop is not None:
             self.loops.resolve_loop(active_loop.loop_id, now=current)
             if not finding.has_new_info and finding.proposed_action is None:
@@ -395,8 +407,7 @@ class LivingScheduler:
                 channel_id=target_channels[0].channel_id if target_channels else "cli",
                 created_at=current,
             )
-            if self.config.mode == "live":
-                self.repo.save_approval(pending_approval)
+            pending_approval.expires_at = current + timedelta(hours=24)
 
         delivered: list[str] = []
         if g2.should_notify_now or pending_approval is not None or urgent:
@@ -409,6 +420,10 @@ class LivingScheduler:
                 loop=active_loop,
                 now=current,
             )
+
+        if pending_approval and delivered and self.config.mode == "live":
+            pending_approval.channel_id = delivered[0]
+            self.repo.save_approval(pending_approval)
 
         return {
             "signal_id": signal.signal_id,
@@ -438,6 +453,7 @@ class LivingScheduler:
                     supports_buttons=supports_buttons,
                 )
             )
+        self.config.apply_runtime_settings(self.repo.list_runtime_settings())
         fb_reply = self.feedback.handle_user_message(channel_id, platform, user_text, now=current)
         if fb_reply is not None:
             return {"handled_as_feedback": True, "reply": fb_reply}
@@ -450,7 +466,13 @@ class LivingScheduler:
             recent_context=recent_context,
             now=current,
         )
+        if self.config.paused:
+            return {"handled_as_feedback": False, "status": "paused"}
         result = self.process_signal(sig, now=current, loops_only=True)
+        if self.planner:
+            tracked = self.repo.get_loop(result["loop_id"]) if result.get("loop_id") else None
+            if not tracked or tracked.kind not in {"web_watch", "price_watch"}:
+                self.planner.enqueue(sig, tracked.loop_id if tracked else None)
         return {"handled_as_feedback": False, **result}
 
     def run_tick(
@@ -464,9 +486,9 @@ class LivingScheduler:
         if self.config.paused:
             return {"skipped": "paused"}
         current = now or datetime.now(timezone.utc)
-        lease_owner = owner or self.owner_id
+        lease_owner = f"{owner or self.owner_id}-{uuid.uuid4().hex[:8]}"
         lease_ttl = max(
-            self.config.tick_interval_seconds,
+            self.config.tick_interval_seconds, 600 if self.planner else 0,
             int(self.config.budgets.investigation_timeout_seconds) + 30,
         )
         if not self.db.acquire_lease(lease_owner, ttl_seconds=lease_ttl, now=current):
@@ -505,9 +527,26 @@ class LivingScheduler:
             tools_by_name = {t.name: t for t in tools}
             raw_probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
             probe_signals = _coalesce_probe_signals(raw_probe_signals)
-            due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in self.loops.get_due_loops(now=current)]
+            due = self.loops.get_due_loops(now=current)
+            due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in due
+                           if lp.origin_source != "initiative"]
 
             outcomes = [self.process_signal(sig, now=current) for sig in [*probe_signals, *due_signals]]
+            if self.planner and self.config.budgets.max_planning_calls_per_day:
+                for loop in sorted((lp for lp in due if lp.origin_source == "initiative"),
+                                   key=lambda lp: lp.next_check_at)[:3]:
+                    try:
+                        status = self.planner.review(loop, current, self)
+                    except Exception as exc:
+                        logger.warning("Review failed for %s: %s", loop.loop_id, type(exc).__name__)
+                        status = "error"
+                    if status in {"invalid", "error", "blocked", "budget"}:
+                        fresh = self.repo.get_loop(loop.loop_id)
+                        if fresh and fresh.status == "open" and fresh.updated_at == loop.updated_at:
+                            self._advance_due_loop(loop, current, current + timedelta(minutes=30))
+                    outcomes.append({"loop_id": loop.loop_id, "status": status})
+                    logger.info("initiative=%s result=%s", loop.loop_id, status)
+                self.planner.batch(current)
             result: dict[str, Any] = {
                 "capabilities_changed": diff.changed,
                 "compiled_probes": compiled,

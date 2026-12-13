@@ -49,6 +49,20 @@ CREATE TABLE IF NOT EXISTS signals (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS planning_queue (
+    signal_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    available_at TEXT NOT NULL,
+    fallback_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS loop_channels (
+    loop_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    PRIMARY KEY(loop_id, channel_id)
+);
+
 CREATE TABLE IF NOT EXISTS open_loops (
     loop_id TEXT PRIMARY KEY,
     topic TEXT NOT NULL,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import json
 import re
 from typing import Any, Callable
@@ -8,9 +9,10 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from living_hermes.config import AutonomyCategoryConfig, LivingHermesConfig
+from living_hermes.delivery.feedback import FeedbackInterpreter
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.loops.manager import OpenLoopManager
-from living_hermes.models import ActionProposal, ProbeFieldMap, ProbeRecipe, ProbeRecord, utc_now
+from living_hermes.models import ProbeFieldMap, ProbeRecipe, ProbeRecord, utc_now
 from living_hermes.probes.cli_sources import CLI_TOOL_PREFIX, execute_cli_probe, validate_cli_argv
 from living_hermes.probes.schema import extract_by_path
 from living_hermes.storage.repositories import StorageRepository
@@ -49,7 +51,7 @@ class LivingCommands:
         updated[category] = cat_cfg.model_dump()
         self.repo.set_runtime_setting("autonomy_categories", updated)
 
-    def handle_slash(self, raw_args: str = "") -> str:
+    def handle_slash(self, raw_args: str = "", channel_id: str = "") -> str:
         self._sync_runtime()
         parts = raw_args.strip().split()
         sub = parts[0].lower() if parts else "status"
@@ -72,10 +74,15 @@ class LivingCommands:
             )
 
         if sub == "loops":
-            items = self.repo.list_loops(status="open")
+            items = [lp for lp in self.repo.list_loops() if channel_id in ("", "cli") or self.repo.in_channel(lp, channel_id)]
             if not items:
                 return "Nenhum fio solto (Open Loop) ativo no momento."
-            lines = [f"- [{lp.loop_id}] ({lp.kind}) {lp.topic}" for lp in items[:20]]
+            zone = ZoneInfo(self.config.delivery.timezone)
+            lines = []
+            for lp in items[:20]:
+                at = lp.next_check_at.astimezone(zone).strftime("%d/%m %H:%M") if lp.next_check_at else "-"
+                kind = "retomada" if lp.origin_source == "initiative" else lp.kind
+                lines.append(f"- [{lp.loop_id}] ({kind}) {lp.topic} · {at}")
             return "Open Loops ativos:\n" + "\n".join(lines)
 
         if sub == "probes":
@@ -134,40 +141,17 @@ class LivingCommands:
             ]
             return "Políticas de autonomia:\n" + "\n".join(lines)
 
-        if sub == "approve" and len(parts) >= 2:
-            apr = self.repo.get_approval(parts[1])
-            if apr is None or apr.status != "pending":
-                return f"Aprovação `{parts[1]}` não encontrada ou já processada."
-            now = datetime.now(timezone.utc)
-            if apr.expires_at is not None and apr.expires_at <= now:
-                apr.status = "expired"
-                self.repo.save_approval(apr)
-                return f"Aprovação `{parts[1]}` expirou e não pode mais ser executada."
-            apr.status = "approved"
-            self.repo.save_approval(apr)
-            audit = self.executor.execute(
-                ActionProposal(
-                    category=apr.category,
-                    tool_name=apr.tool_name,
-                    target=str(apr.args.get("target", apr.tool_name)),
-                    args=apr.args,
-                    summary=apr.summary,
-                ),
-                jev_confidence=apr.jev_confidence,
-                approval_id=apr.approval_id,
-                now=now,
+        if sub in {"approve", "reject"} and len(parts) == 2:
+            return FeedbackInterpreter(self.repo, self.loops, self.executor).decide(
+                parts[1], channel_id, sub == "approve", datetime.now(timezone.utc)
             )
-            return f"Aprovado e executado ({audit.audit_id}): {audit.result_summary}"
+        if sub in {"resolve", "mute"} and len(parts) == 2:
+            phrase = "done" if sub == "resolve" else "mute"
+            return FeedbackInterpreter(self.repo, self.loops, self.executor).handle_user_message(
+                channel_id, "", f"{phrase} {parts[1]}"
+            ) or "Assunto indisponível neste canal."
 
-        if sub == "reject" and len(parts) >= 2:
-            apr = self.repo.get_approval(parts[1])
-            if apr is None or apr.status != "pending":
-                return f"Aprovação `{parts[1]}` não encontrada ou já processada."
-            apr.status = "rejected"
-            self.repo.save_approval(apr)
-            return f"Aprovação `{parts[1]}` cancelada."
-
-        return "Uso: `/living <status|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|pause|resume>`"
+        return "Uso: `/living <status|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
 
     def handle_tool_status(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         return json.dumps({"status": self.handle_slash("status")})

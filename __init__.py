@@ -33,6 +33,7 @@ from living_hermes.delivery.router import OmnichannelRouter
 from living_hermes.investigator.agent_loop import ReadOnlyAgentInvestigator
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.runner import HermesInvestigator
+from living_hermes.loops.intentions import Planner
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.memory_bridge.sources import ProfileMemory
@@ -273,6 +274,10 @@ def register(ctx: Any) -> None:
                     "fique à vontade:\n\n"
                     f"{text}"
                 )
+                if buttons or "apr-" in text or text.endswith("?"):
+                    directive = ("[Living Hermes] Repasse o texto abaixo ao usuário literalmente, "
+                                 "preservando IDs e comandos. Não execute ações nem ferramentas.\n"
+                                 + text)
                 return bool(injector(directive, role="user", session_key=channel_id))
             except Exception:
                 return False
@@ -322,6 +327,7 @@ def register(ctx: Any) -> None:
         memory, packer, decision_engine, policy_gate, investigator, executor, router, feedback,
         selector=selector,
         memory_sweeper=memory_sweeper,
+        planner=Planner(repo, config, _llm_complete) if _has_llm() else None,
     )
     set_cfg = getattr(ctx, "set_config", None)
     commands = LivingCommands(config, repo, loops, executor, set_config_fn=set_cfg if callable(set_cfg) else None)
@@ -532,7 +538,7 @@ def register(ctx: Any) -> None:
             or kwargs.get("assistant_message")
             or ""
         ).strip()
-        if not user_text or user_text.startswith("[Living Hermes"):
+        if not user_text or user_text.startswith(("[Living Hermes", "/living")):
             return
         if _turn_scheduled_cron(kwargs, cid):
             return
@@ -636,7 +642,7 @@ def register(ctx: Any) -> None:
                 "Setup do Living Hermes iniciado em background — descobrindo MCPs e CLIs autenticados "
                 "(como Composio). Acompanhe em alguns segundos com `/living probes` ou `/living status`."
             )
-        return commands.handle_slash(args)
+        return commands.handle_slash(args, channel_id=cid)
 
     ctx.register_command(
         name="living",

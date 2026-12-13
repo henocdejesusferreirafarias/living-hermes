@@ -80,6 +80,11 @@ class OmnichannelRouter:
         current = now or datetime.now(timezone.utc)
         date_key = current.strftime("%Y-%m-%d")
 
+        if any(r.rule_type == "mute" and r.match_pattern and
+               any(t.casefold().startswith(r.match_pattern.casefold()) for t in
+                   [topic, loop.topic if loop else ""]) for r in self.repo.list_preferences()):
+            return []
+
         # Quiet hours check
         if self.is_quiet_hours(current) and not (urgent and self.config.delivery.urgent_bypasses_quiet_hours):
             return []
@@ -114,6 +119,11 @@ class OmnichannelRouter:
                     targets.append(ch)
                     seen_ids.add(ch.channel_id)
 
+        if approval:
+            is_multi_target = False
+        if loop and loop.origin_source == "initiative" and not is_strict_pinned:
+            targets = [ch for ch in self.repo.list_channels() if ch.channel_id == loop.origin_channel]
+
         if self.config.mode == "shadow":
             self.repo.record_shadow_event(
                 event_id=f"shd-{uuid.uuid4().hex[:10]}",
@@ -136,12 +146,9 @@ class OmnichannelRouter:
                         {"label": "Aprovar", "callback": f"/living approve {approval.approval_id}"},
                         {"label": "Cancelar", "callback": f"/living reject {approval.approval_id}"},
                     ]
-                else:
-                    body = (
-                        f"{text}\n\n"
-                        f"Responda \"pode fazer\" para executar ({approval.approval_id}), "
-                        f"\"cancelar\" para recusar, ou \"já resolvi\"."
-                    )
+                body = (f"{text}\n\n{approval.summary} ({approval.tool_name})\n"
+                        f"Para confirmar: pode fazer {approval.approval_id}\n"
+                        f"Para recusar: cancelar {approval.approval_id}")
             res = self.send_fn(ch.channel_id, body, buttons)
             if res is not False:
                 delivered_ids.append(ch.channel_id)
@@ -153,5 +160,5 @@ class OmnichannelRouter:
             if loop is not None:
                 loop.last_notified_at = current
                 loop.updated_at = current
-                self.repo.upsert_loop(loop)
+                self.repo.record_delivery(loop.loop_id, delivered_ids, current)
         return delivered_ids
