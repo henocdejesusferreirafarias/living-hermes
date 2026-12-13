@@ -33,3 +33,12 @@ hermes living mode live
 ```bash
 python -m pytest -v
 ```
+## Memória em segundo plano
+
+O Living Hermes resolve o perfil pelo `get_hermes_home()` do Hermes. A consulta tenta `fact_store.search` com o assunto do sinal, combina os resultados com trechos de USER.md e MEMORY.md e limita o contexto da investigação a 1.500 caracteres. O perfil enviado à triagem reserva espaço para as três fontes dentro de 250 caracteres. O investigador pode usar `session_search` quando a ferramenta está disponível.
+
+Para Holographic com escopo de perfil e banco padrão, o plugin pode ler `memory_store.db` em modo somente leitura. A busca local ordena fatos por palavras em comum quando a ferramenta não retorna resultados. Essa alternativa não executa a recuperação HRR. Não há leitura direta de bancos personalizados nem de fatos com escopo de usuário, chat ou tópico.
+
+A varredura diária lê até 10.000 caracteres de cada arquivo e 11.800 dos fatos mais recentes (até 500 registros acima ou no limite de confiança). O conteúdo selecionado pode seguir para o modelo configurado no Hermes. Com o mesmo hash, a etapa de extração é pulada. Os registros de log `living_hermes.memory` indicam a fonte e a quantidade de resultados sem incluir o texto das consultas ou dos fatos.
+
+Para verificar a integração, procure `memory query` nos logs após uma investigação. `source=fact_store` indica que o provedor retornou fatos. `source=sqlite` indica uso da busca local. `source=none` ainda permite contexto dos arquivos nativos. O espelhamento de novas adições no Holographic não importa o histórico anterior.

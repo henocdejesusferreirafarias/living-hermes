@@ -7,7 +7,6 @@ import json
 import logging
 from pathlib import Path
 import re
-import sqlite3
 import sys
 import threading
 import time
@@ -36,6 +35,7 @@ from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
+from living_hermes.memory_bridge.sources import ProfileMemory
 from living_hermes.memory_bridge.sweeper import MemorySweeper
 from living_hermes.models import ActionProposal, ChannelActivity, InvestigationResult
 from living_hermes.probes.cli_sources import (
@@ -251,77 +251,7 @@ def register(ctx: Any) -> None:
             return str(getattr(res, "text", res))
         return "{}"
 
-    def _read_hermes_memory_files(max_chars: int = 6000) -> str:
-        hermes_home = Path.home() / ".hermes"
-        sections: list[str] = []
-        for label, rel in (
-            ("USER.md", Path("memories") / "USER.md"),
-            ("MEMORY.md", Path("memories") / "MEMORY.md"),
-        ):
-            fp = hermes_home / rel
-            if fp.is_file():
-                try:
-                    txt = fp.read_text(encoding="utf-8", errors="ignore").strip()
-                    if txt:
-                        sections.append(f"[{label}]\n{txt[:2200]}")
-                except Exception:
-                    continue
-
-        mem_db = hermes_home / "memory_store.db"
-        if mem_db.is_file():
-            conn = None
-            try:
-                conn = sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True, timeout=2.0)
-                rows = conn.execute(
-                    "SELECT content, category, tags FROM facts ORDER BY updated_at DESC LIMIT 35"
-                ).fetchall()
-                if rows:
-                    fact_lines = [
-                        f"- [{cat or 'fact'}] {str(content).strip()[:220]}"
-                        for content, cat, _tags in rows
-                        if str(content or "").strip()
-                    ]
-                    if fact_lines:
-                        sections.append("[Holographic Facts]\n" + "\n".join(fact_lines))
-            except Exception:
-                pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-
-        return "\n\n".join(sections)[:max_chars]
-
-    def _read_memory(query: str) -> str:
-        reader = getattr(ctx, "read_memory", None)
-        if callable(reader):
-            return str(reader(query) or "")
-        dispatcher = getattr(ctx, "dispatch_tool", None)
-        if callable(dispatcher):
-            for mem_tool, mem_args in (
-                ("fact_store", {"action": "search", "query": query}),
-                ("holographic_search", {"query": query}),
-                ("memory_search", {"query": query}),
-                ("memory", {"action": "search", "query": query}),
-            ):
-                try:
-                    raw = dispatcher(mem_tool, mem_args)
-                    low = str(raw).lower()
-                    if raw and "unknown tool" not in low and "not found" not in low and '"error"' not in low:
-                        return str(raw)
-                except Exception:
-                    continue
-        return _read_hermes_memory_files(max_chars=1800)
-
-    def _read_memory_corpus() -> str:
-        reader = getattr(ctx, "read_memory", None)
-        if callable(reader):
-            txt = str(reader("all active goals, exams, projects, deadlines, trips, pending follow-ups") or "").strip()
-            if txt:
-                return txt[:6000]
-        return _read_hermes_memory_files(max_chars=6000)
+    sources = ProfileMemory.for_context(ctx)
 
     def _send_gateway(channel_id: str, text: str, buttons: list[dict[str, str]] | None = None) -> bool:
         sender = getattr(ctx, "send_message", None)
@@ -366,11 +296,11 @@ def register(ctx: Any) -> None:
     probe_runner = ProbeRunner(repo, _invoke_tool, compiler)
     bus = SignalBus(repo)
     loops = OpenLoopManager(repo)
-    memory = MemoryBridge(repo, _read_memory)
+    memory = MemoryBridge(repo, sources.query)
     memory_sweeper = MemorySweeper(
         repo=repo,
         loops=loops,
-        corpus_fn=_read_memory_corpus,
+        corpus_fn=sources.corpus,
         llm_complete_fn=_llm_complete if _has_llm() else None,
     )
     packer = ContextPacker(config.jev.max_state_chars)
