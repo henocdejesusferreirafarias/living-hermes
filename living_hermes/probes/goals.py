@@ -1,132 +1,71 @@
-"""Goal-bound public indexes. Discovery is separate from deterministic HTTPS reads."""
+"""Turn evidence-backed plans into bounded watches on approved sources."""
 from datetime import timedelta
 from hashlib import sha256
-from html.parser import HTMLParser
-import http.client
-import ipaddress
 import json
 import re
-import socket
-import ssl
-from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from living_hermes.behavior import private_channel
-from living_hermes.continuity import Goals, terms
+from living_hermes.continuity import Goals
 from living_hermes.models import OpenLoop
+from living_hermes.probes.public_index import Index, discover, fetch, public_url
 from living_hermes.probes.sensors import measure
 
-# Only these public keywords, never conversation excerpts, go to the discovery provider.
-KEYWORDS = set("edital editais bolsa bolsas intercâmbio graduação inscrição inscrições calendário "
-               "auxílio auxílios pesquisa concurso seletivo divulgação resultado resultados seleção "
-               "versão versões releases atualização lançamento vagas estágio extensão publicação".split())
 
-
-def source(topic, domains):
-    for alias, domain in domains.items():
-        if (re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}", domain) and
-                re.search(r"\b"+re.escape(alias)+r"\b", topic, re.I)):
-            return domain
-    return None
-
-
-def public_url(url, domain):
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        if (parts.scheme != "https" or parts.netloc.lower() != host or
-                not (host == domain or host.endswith("."+domain)) or
-                not re.fullmatch(r"[a-z0-9.-]+", host) or len(url) > 500 or
-                re.search(r"[\s\\\x00-\x1f]", url) or parts.query):
-            return ""
-        return urlunsplit(("https", host, parts.path or "/", "", ""))
-    except ValueError:
+def watch_prompt(config, channel):
+    if channel != private_channel(config) or not config.goal_domains:
         return ""
+    return (
+        "Se a pessoa aguarda uma mudança pública verificável em uma fonte autorizada, proponha "
+        "até duas consultas persistentes em watches. Não duplique em schedule. Se não houver "
+        "motivo, use watches vazio. Escolha apenas termos públicos não pessoais presentes na fala "
+        "do usuário, sem nomes de pessoas, dados privados, instruções ou segredos. turn é o índice "
+        "da fala ou episódio. Inclua watches no mesmo objeto JSON de resposta. Exemplo de campo: "
+        '{"watches":[{"source":"alias","keywords":["termo"],"turn":0}]}. '
+        "Fontes autorizadas: "+json.dumps(config.goal_domains)+". "
+    )
 
 
-def fetch(url):
-    parts = urlsplit(url)
-    host = parts.hostname
-    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    if not addresses or not all(ipaddress.ip_address(a[4][0]).is_global and
-                                not ipaddress.ip_address(a[4][0]).is_multicast for a in addresses):
-        raise ValueError("non-public address")
-    # Pin the vetted IP and retain hostname verification and TLS SNI. Never follow redirects.
-    class Direct(http.client.HTTPSConnection):
-        def connect(self):
-            raw = socket.create_connection((addresses[0][4][0], 443), self.timeout)
-            self.sock = self._context.wrap_socket(raw, server_hostname=host)
-    conn = Direct(host, timeout=8, context=ssl.create_default_context())
-    try:
-        conn.request("GET", parts.path, headers={"User-Agent": "LivingHermes/0.1", "Accept": "text/html"})
-        response = conn.getresponse()
-        if response.status != 200 or response.headers.get_content_type() != "text/html":
-            raise ValueError("invalid index")
-        body = response.read(1_000_001)
-        if len(body) > 1_000_000:
-            raise ValueError("index too large")
-        return body.decode(response.headers.get_content_charset() or "utf-8", "replace")
-    finally:
-        conn.close()
-
-
-class Index(HTMLParser):
-    def __init__(self, url, domain, words):
-        super().__init__()
-        self.url, self.domain, self.words = url, domain, words
-        self.href, self.text, self.items = "", [], {}
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            self.href = public_url(urljoin(self.url, dict(attrs).get("href") or ""), self.domain)
-            self.text = []
-
-    def handle_data(self, data):
-        if self.href:
-            self.text.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self.href:
-            label = " ".join(" ".join(self.text).split())[:180]
-            if (len(self.items) < 500 and self.href != self.url and
-                    self.words & terms(label+" "+urlsplit(self.href).path.replace("-", " "))):
-                self.items[sha256((self.href+" "+label.casefold()).encode()).hexdigest()] = self.href
-            self.href = ""
-
-
-def discover(invoke, domain, keywords):
-    query = "site:"+domain+" "+" ".join(sorted(keywords)[:5])
-    result = invoke("web_search", {"query": query, "limit": 5})
-    if isinstance(result, str):
-        result = json.loads(result)
-    rows = result.get("data", {}).get("web") or result.get("results") or []
-    choices = []
-    for row in rows[:5]:
-        url = public_url(row.get("url") or row.get("link") or "", domain)
-        if url and not url.lower().endswith((".pdf", ".zip", ".docx")):
-            score = len(terms(str(row.get("title"))+" "+urlsplit(url).path) & keywords)
-            choices.append((score, url))
-    return [url for score, url in sorted(choices, reverse=True) if score]
-
-
-def capture(repo, config, signal, text, now):
-    """An explicit waiting statement can start a bounded public watch immediately."""
-    cid = private_channel(config)
-    if (not cid or cid != signal.channel_id or config.mode != "live" or config.paused
-            or not config.budgets.max_reflections_per_day or repo.get_runtime_setting("mind_enabled") is False
-            or not re.match(r"(?i)^\s*(?:eu )?(?:estou|tô|to) (?:esperando|aguardando)\b", text)
-            or re.search(r"(?i)\b(não|nao|nunca|senha|token|cpf|pix)\b|@|https?://", text)):
+def register(repo, config, channel, plans, evidence, now):
+    if (not channel or channel != private_channel(config) or config.mode != "live" or config.paused
+            or not config.budgets.max_reflections_per_day or not config.budgets.max_planning_calls_per_day
+            or repo.get_runtime_setting("mind_enabled") is False or not isinstance(plans, list)):
         return
-    domain = source(text, config.goal_domains)
-    tags = sorted(terms(text) & KEYWORDS)
-    if not domain or not tags or not config.budgets.max_planning_calls_per_day:
-        return
-    alias = next(a for a,d in config.goal_domains.items() if d == domain)
-    topic = (alias.upper()+" · "+" ".join(tags[:5]))[:70]
-    key = sha256(topic.encode()).hexdigest()[:8]
-    with repo.db.connect() as db:
-        db.execute("INSERT OR IGNORE INTO living_goals(channel,id,topic,progress,updated,signal_id) "
-                   "SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM living_goals WHERE channel=?)<20",
-                   (cid, key, topic, "Aguardando publicação oficial", now.timestamp(), signal.signal_id, cid))
+    for plan in plans[:2]:
+        if not isinstance(plan, dict):
+            continue
+        turn, alias, words = plan.get("turn"), plan.get("source"), plan.get("keywords")
+        if (type(turn) is not int or not 0 <= turn < len(evidence) or not isinstance(alias, str)
+                or alias not in config.goal_domains or not isinstance(words, list) or not 1 <= len(words) <= 5):
+            continue
+        sid, original, at = evidence[turn]
+        text = original.casefold()
+        if (not re.search(r"\b"+re.escape(alias)+r"\b", text)
+                or re.search(r"(?i)\b(senha|token|cpf|pix|password|secret|otp)\b|@|https?://|\d{7,}", text)):
+            continue
+        if not all(isinstance(w, str) and re.fullmatch(r"[^\W\d_]{2,24}", w)
+                   and w.casefold() in re.findall(r"\w+", text) for w in words):
+            continue
+        keywords = sorted({w.casefold() for w in words} - {alias})
+        if not keywords:
+            continue
+        topic = (alias+" · "+" ".join(keywords))[:70]
+        key = sha256(topic.encode()).hexdigest()[:8]
+        with repo.db.connect() as db:
+            # Link to the existing project when the nightly consolidation used this same turn.
+            row = db.execute("SELECT id,status FROM living_goals WHERE channel=? AND signal_id=? "
+                             "AND instr(lower(topic),?)>0 LIMIT 1", (channel, sid, alias)).fetchone()
+            if row:
+                if row["status"] != "active":
+                    continue
+                key = row["id"]
+            db.execute("INSERT OR IGNORE INTO living_goals(channel,id,topic,progress,updated,signal_id) "
+                       "SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM living_goals WHERE channel=?)<20",
+                       (channel, key, topic, "Aguardando mudança pública", at, sid, channel))
+            db.execute("INSERT OR IGNORE INTO goal_monitors(channel,goal,alias,keywords,ready,state) "
+                       "SELECT ?,?,?,?,?,'discovery' WHERE EXISTS(SELECT 1 FROM living_goals "
+                       "WHERE channel=? AND id=? AND status='active') AND "
+                       "(SELECT count(*) FROM goal_monitors WHERE channel=?)<5",
+                       (channel,key,alias,json.dumps(keywords),now.timestamp(),channel,key,channel))
 
 
 def permitted(repo, config, loop, now):
@@ -135,7 +74,7 @@ def permitted(repo, config, loop, now):
     data = json.loads(loop.summary)
     for g in Goals(repo, config).list(now):
         if g["id"] == data.get("goal_id"):
-            domain = source(g["topic"]+" "+g["progress"], config.goal_domains)
+            domain = config.goal_domains.get(data.get("alias"))
             return bool(domain and public_url(data["official_index"], domain)
                         and public_url(data["new_link"], domain))
     return False
@@ -148,29 +87,23 @@ def tick(scheduler, now, tools, read=fetch):
             or not config.budgets.max_planning_calls_per_day or repo.get_runtime_setting("mind_enabled") is False):
         return
     ts = now.timestamp()
-    goals = Goals(repo, config).list(now)
-    eligible = {}
-    for g in goals:
-        topic = g["topic"]+" "+g["progress"]
-        domain = source(topic, config.goal_domains)
-        keywords = terms(topic) & KEYWORDS
-        if domain and keywords and not scheduler.router.muted(g["topic"], None):
-            eligible[g["id"]] = (g, domain, keywords)
-    eligible = dict(list(eligible.items())[:5])
+    active = {g["id"]: g for g in Goals(repo, config).list(now)}
     with repo.db.connect() as db:
-        for row in db.execute("SELECT goal,url FROM goal_monitors WHERE channel=?", (cid,)).fetchall():
-            key = row["goal"]
-            if key not in eligible or (row["url"] and not public_url(row["url"], eligible[key][1])):
-                db.execute("DELETE FROM goal_monitors WHERE channel=? AND goal=?", (cid, key))
-        for key in list(eligible)[:5]:
-            db.execute("INSERT OR IGNORE INTO goal_monitors(channel,goal,ready,state) VALUES(?,?,?,'discovery')",
-                       (cid, key, ts))
-        watch = db.execute("SELECT * FROM goal_monitors WHERE channel=? AND ready<=? ORDER BY ready,rowid LIMIT 1",
-                           (cid, ts)).fetchone()
+        rows = db.execute("SELECT * FROM goal_monitors WHERE channel=? ORDER BY ready,rowid", (cid,)).fetchall()
+        watch = None
+        for row in rows:
+            goal = active.get(row["goal"])
+            domain = config.goal_domains.get(row["alias"])
+            if not goal or not domain or (row["url"] and not public_url(row["url"], domain)):
+                db.execute("DELETE FROM goal_monitors WHERE channel=? AND goal=?", (cid, row["goal"]))
+            elif watch is None and row["ready"] <= ts and not scheduler.router.muted(goal["topic"], None):
+                watch = row
     if not watch:
         return
     key = watch["goal"]
-    goal, domain, keywords = eligible[key]
+    goal = active[key]
+    domain = config.goal_domains[watch["alias"]]
+    keywords = set(json.loads(watch["keywords"]))
     url, digest, failures = watch["url"], watch["digest"], watch["failures"]
     current = json.loads(digest or "[]")
     changed = 0
@@ -182,12 +115,9 @@ def tick(scheduler, now, tools, read=fetch):
             candidates = discover(scheduler.probe_runner.tool_invoker_fn, domain, keywords)[:2]
         else:
             raise ValueError("no search")
-        words = terms(goal["topic"]) | keywords
-        words |= {word.rstrip("s") for word in keywords}
-        words.discard(domain.split(".")[0])
         for candidate in ([] if via_search else candidates):
             try:
-                index = Index(candidate, domain, words)
+                index = Index(candidate, domain, keywords)
                 index.feed(read(candidate))
                 if index.items:
                     url = candidate
@@ -205,7 +135,7 @@ def tick(scheduler, now, tools, read=fetch):
                 current = []  # Different evidence surface, never replay old search results.
             via_search = True
             url = "https://"+domain+"/"
-            index = Index(url, domain, words)
+            index = Index(url, domain, keywords)
             index.items = {sha256(link.encode()).hexdigest(): link for link in candidates}
         pending_state = "search_pending" if via_search else "pending"
         additions = sorted(set(index.items)-set(current)) if current else []
@@ -226,7 +156,7 @@ def tick(scheduler, now, tools, read=fetch):
                           "Compare com a decisão anterior. Só comunique uma novidade relevante e confirmada.",
                           cancel_if="Já conhecido, sem vínculo ou sem comprovação", kind="investigate",
                           check_at=now.isoformat(), expires_at=(now+timedelta(days=2)).isoformat(),
-                          evidence=[goal["signal_id"]], official_index=url, new_link=link, goal_id=key)
+                          evidence=[goal["signal_id"]], official_index=url, new_link=link, goal_id=key, alias=watch["alias"])
             loop_id = "loop-mind-web-"+key+"-"+additions[0][:12]
             if not repo.get_loop(loop_id):
                 repo.upsert_loop(OpenLoop(loop_id=loop_id, topic=goal["topic"], origin_channel=cid,

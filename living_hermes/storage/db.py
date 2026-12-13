@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS sensor_daily (
     errors INTEGER DEFAULT 0, PRIMARY KEY(day,probe)
 );
 CREATE TABLE IF NOT EXISTS goal_monitors (
-    channel TEXT, goal TEXT, url TEXT DEFAULT '', digest TEXT DEFAULT '', ready REAL,
+    channel TEXT, goal TEXT, alias TEXT, keywords TEXT, url TEXT DEFAULT '', digest TEXT DEFAULT '', ready REAL,
     checked REAL, failures INTEGER DEFAULT 0, state TEXT, PRIMARY KEY(channel,goal)
 );
 

@@ -104,7 +104,8 @@ def test_public_watch(tmp_db, repo):
     sig = Signal(signal_id="conv-test", channel_id=CID, kind="conversation", source="test",
                  body="Usuário: "+text, created_at=NOW)
     repo.save_signal(sig)
-    goals.capture(repo, s.config, sig, text, NOW)
+    goals.register(repo, s.config, CID, [{"source":"uema","keywords":["edital"],"turn":0}],
+                   [(sig.signal_id, text, NOW.timestamp())], NOW)
     goal, = Goals(repo, s.config).list(NOW)
     searches = []
     def search(name, args):
@@ -152,7 +153,8 @@ def test_only_send_verified_goal_link(tmp_db, repo, match):
     sig = Signal(signal_id="conv-example", channel_id=CID, kind="conversation", source="test",
                  body="Usuário: "+text, created_at=NOW-timedelta(hours=2))
     repo.save_signal(sig)
-    goals.capture(repo, s.config, sig, text, NOW)
+    goals.register(repo, s.config, CID, [{"source":"uema","keywords":["edital"],"turn":0}],
+                   [(sig.signal_id, text, NOW.timestamp())], NOW)
     root = "https://www.uema.br/"
     s.probe_runner.tool_invoker_fn = lambda *_: {"results":[{"url":root, "title":"Edital"}]}
     html = '<a href="/old">Edital anterior</a>'
@@ -177,7 +179,8 @@ def test_search_fallback(tmp_db, repo):
     s.config.goal_domains = {"uema": "uema.br"}
     text = "Estou esperando o edital da UEMA"
     sig = Signal(signal_id="c", channel_id=CID, kind="conversation", source="test")
-    goals.capture(repo, s.config, sig, text, NOW)
+    goals.register(repo, s.config, CID, [{"source":"uema","keywords":["edital"],"turn":0}],
+                   [(sig.signal_id, text, NOW.timestamp())], NOW)
     results = [{"url":"https://www.uema.br/edital-1", "title":"Edital anterior"},
                {"url":"https://uema.br.other.com/edital", "title":"Edital falso"}]
     s.probe_runner.tool_invoker_fn = lambda *_: {"results":results}
@@ -190,3 +193,27 @@ def test_search_fallback(tmp_db, repo):
     goals.tick(s, NOW+timedelta(hours=8), {"web_search":True}, offline)
     loop, = repo.list_loops()
     assert "edital-2" in loop.summary and "other.com" not in loop.summary
+
+@pytest.mark.parametrize("alias,word,statement", [
+    ("studio","release","Let me know when Studio announces its next release"),
+    ("atlas","ingressos","Adoraria saber quando o Atlas liberar os ingressos"),
+    ("delta","livraison","Je voudrais suivre la livraison de Delta"),
+])
+def test_generic_planning(tmp_db, repo, alias, word, statement):
+    s, _ = harness(tmp_db, repo, [], history=False, reviews=[{"schedule": [], "watches":[
+        {"turn":0,"source":alias,"keywords":[word]}]}])
+    s.config.goal_domains = {alias:"example.org"}
+    s.ingest_conversation(CID, "telegram", statement, now=NOW)
+    s.planner.batch(NOW+timedelta(minutes=2))
+    with repo.db.connect() as db:
+        row = db.execute("SELECT alias,keywords FROM goal_monitors").fetchone()
+    assert row["alias"] == alias and json.loads(row["keywords"]) == [word]
+
+
+def test_invalid_plans(tmp_db, repo):
+    s, _ = harness(tmp_db, repo, [], history=False)
+    s.config.goal_domains = {"studio":"example.org"}
+    for text in ["Studio novidades", "release", "Studio release senha"]:
+        goals.register(repo, s.config, CID, [{"source":"studio","keywords":["release"],"turn":0}],
+                       [("c", text, NOW.timestamp())], NOW)
+    assert not Goals(repo, s.config).list(NOW)

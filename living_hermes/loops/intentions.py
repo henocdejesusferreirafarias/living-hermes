@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, BaseModel, Field
 
-from living_hermes.probes.goals import permitted
+from living_hermes.probes.goals import permitted, register, watch_prompt
 from living_hermes.continuity import Goals, recall, repeats
 from living_hermes.behavior import Behavior
 from living_hermes.models import OpenLoop, Signal
@@ -28,6 +28,7 @@ class Intent(BaseModel):
 
 
 class Plan(BaseModel):
+    watches: object = None
     cancel: list[str] = Field(default_factory=list, max_length=8)
     schedule: list[Intent] = Field(max_length=3)
 
@@ -90,7 +91,7 @@ class Planner:
                   if lp.origin_channel == cid and lp.origin_source == "initiative"}
         turns = [Signal.model_validate_json(row["payload_json"]) for row in rows]
         try:
-            plan = self._call(now, (
+            plan = self._call(now, watch_prompt(self.config, cid) + (
                 'Identifique compromissos ou oportunidades pessoais concretas, mesmo sem pedido explícito. '
                 'Exemplo: após uma apresentação importante, perguntar como foi. Sem motivo, use schedule vazio. '
                 'Não crie lembretes de rotina, cron, assuntos resolvidos, sensíveis ou duplicados. '
@@ -103,6 +104,9 @@ class Planner:
                 "active": {k: v.summary for k, v in list(active.items())[:12]}}, Plan)
             if plan is None:
                 return
+            register(self.repo, self.config, cid, plan.watches, [
+                (t.signal_id, t.body.partition("\nHermes:")[0].partition("\n[Contexto recente]")[0].removeprefix("Usuário: "),
+                 t.created_at.timestamp()) for t in turns], now)
             for key in set(plan.cancel) & active.keys():
                 self._close(active.pop(key), now)
             superseded = set()

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from living_hermes.continuity import Goals, Progress, prior_answer
+from living_hermes.probes.goals import register, watch_prompt
 from living_hermes.behavior import Behavior
 from living_hermes.memory_bridge.sources import _clean, REFLECTION_CHARS
 from living_hermes.models import OpenLoop, Signal
@@ -24,6 +25,7 @@ class Pattern(BaseModel):
 
 
 class Dream(BaseModel):
+    watches: object = None
     goals: list[Progress] = Field(default_factory=list, max_length=3)
     patterns: list[Pattern] = Field(max_length=3)
 
@@ -240,12 +242,14 @@ class Mind:
                 return "limit"
         outcome, notes, loop_id = "error", None, None
         try:
-            raw = self.complete(self._prompt(local, dream, context),
+            raw = self.complete((watch_prompt(self.config, cid) if dream else "") + self._prompt(local, dream, context),
                                 "living-dream" if dream else "living-heartbeat")
             body = raw[raw.index("{"):raw.rindex("}")+1]
             if dream:
                 consolidation = Dream.model_validate_json(body)
                 goals.update(consolidation.goals, episodes, now, _safe)
+                register(self.repo, self.config, cid, consolidation.watches,
+                         [(e["sid"],e["text"],e["at"]) for e in episodes], now)
                 patterns = consolidation.patterns
                 valid = [p.hypothesis for p in patterns if _safe(p.hypothesis)
                          and all(0 <= i < len(episodes) for i in p.sources)

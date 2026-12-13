@@ -15,7 +15,7 @@ from typing import Any, Callable
 import uuid
 from zoneinfo import ZoneInfo
 
-from living_hermes.behavior import Behavior, private_channel
+from living_hermes.behavior import Behavior
 from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.config import LivingHermesConfig
@@ -537,8 +537,6 @@ class LivingScheduler:
         if self.config.paused:
             return {"handled_as_feedback": False, "status": "paused"}
         self.repo.enqueue_signal(sig)
-        if self.mind and channel_id == private_channel(self.config):
-            goal_sensors.capture(self.repo, self.config, sig, user_text, current)
         result = self.inbox.process(self, sig, current)
         return {"handled_as_feedback": False, **result}
 
