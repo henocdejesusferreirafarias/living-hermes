@@ -12,6 +12,7 @@ from typing import Any, Callable
 import uuid
 from zoneinfo import ZoneInfo
 
+from living_hermes.behavior import Behavior
 from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.config import LivingHermesConfig
@@ -318,7 +319,7 @@ class LivingScheduler:
             return {"signal_id": signal.signal_id, "status": "jev_budget_exhausted"}
 
         matched_loops = [due_loop] if due_loop else self.loops.match_top_k(signal, k=5, now=current)
-        user_card = self.memory_bridge.get_user_card(max_chars=250, now=current)
+        user_card = self.memory_bridge.get_user_card(now=current)
         prefs = self.repo.list_preferences()
 
         # Layer 1 — Gate 1
@@ -436,7 +437,10 @@ class LivingScheduler:
         review = (not g2.should_notify_now and not urgent and not pending_approval and
                   blocked and finding.has_new_info and not finding.proposed_action)
         if g2.should_notify_now or pending_approval is not None or urgent or review:
-            rendered = render_proactive_message(finding, action_note=action_note)
+            detail = "auto"
+            if not urgent and finding.proposed_action is None:
+                detail = Behavior(self.repo, self.config).profile(current)["detail"]
+            rendered = render_proactive_message(finding, action_note=action_note, detail=detail)
             delivered = self.outbox.submit(
                 signal.signal_id, finding.topic, rendered, current, urgent=urgent,
                 approval=pending_approval, loop=target_loop, review=finding if review else None,
@@ -508,6 +512,10 @@ class LivingScheduler:
         if fb_reply is not None:
             return {"handled_as_feedback": True, "reply": fb_reply}
 
+        try:
+            Behavior(self.repo, self.config).observe(channel_id, user_text, current)
+        except Exception as exc:
+            logger.warning("Reaction unavailable: %s", type(exc).__name__)
         sig = self.signal_bus.from_conversation_turn(
             channel_id,
             platform,

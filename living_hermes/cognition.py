@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from living_hermes.memory_bridge.sources import _clean
+from living_hermes.behavior import Behavior
+from living_hermes.memory_bridge.sources import _clean, REFLECTION_CHARS
 from living_hermes.models import OpenLoop, Signal
 from living_hermes.loops.intentions import Intent
 
@@ -101,6 +102,9 @@ def mind_status(repo, config, args, channel_id):
     if not cid:
         state = "aguardando canal privado fixado"
     lines = [f"Reflexões · {state} · {day} · {len(runs)}/{config.budgets.max_reflections_per_day}"]
+    limit = Behavior(repo, config).profile(datetime.now(zone))["limit"]
+    lines.append(f"Iniciativas espontâneas · até {limit}/dia · investigação até "
+                 f"{min(config.budgets.max_curiosity_steps, config.budgets.max_investigation_steps)} passos")
     lines.extend(f"{slot} · {outcome}" for slot, outcome in runs)
     lines.append("Modelo do Hermes · chamadas concluídas e tokens informados")
     lines.extend(f"{model} · {purpose} · {n} chamadas · {tokens} tokens ({measured}/{n} medidas)"
@@ -172,8 +176,7 @@ class Mind:
             runs = db.execute("SELECT * FROM reflection_runs WHERE day=?", (day,)).fetchall()
             if len(runs) >= self.config.budgets.max_reflections_per_day or any(r["slot"] == slot for r in runs):
                 return "limit"
-            if not dream and any(r["loop_id"] or (r["slot"] != "dream" and ts-r["created"] < 14400)
-                                 for r in runs):
+            if not dream and any(r["slot"] != "dream" and ts-r["created"] < 14400 for r in runs):
                 return "cooldown"
             if db.execute("SELECT 1 FROM planning_queue LIMIT 1").fetchone():
                 return "busy"
@@ -184,6 +187,9 @@ class Mind:
                 "SELECT * FROM reflection_runs WHERE scope=? AND slot='dream' AND outcome='consolidated' "
                 "ORDER BY created DESC LIMIT 1", (scope,)
             ).fetchone()
+        profile = Behavior(self.repo, self.config).profile(now)
+        if not dream and sum(bool(r["loop_id"]) for r in runs) >= profile["limit"]:
+            return "cooldown"
         usage = self.repo.get_budget(now.date().isoformat())
         if not dream and usage["notifications_sent"] >= self.config.budgets.max_notifications_per_day:
             return "cap"
@@ -195,7 +201,8 @@ class Mind:
             return "unchanged"
         loops = [lp for lp in self.repo.list_loops(status=None)
                  if lp.origin_channel == cid and (lp.status == "open" or lp.updated_at > now-timedelta(days=7))]
-        if not dream and any(lp.status == "open" and lp.loop_id.startswith("loop-mind-") for lp in loops):
+        if not dream and sum(lp.status == "open" and lp.loop_id.startswith("loop-mind-")
+                             for lp in loops) >= profile["limit"]:
             return "pending"
         context = {"episodes": dict(enumerate(episodes)),
                    "topics": [(lp.topic, lp.status) for lp in loops[:20]],
@@ -203,9 +210,10 @@ class Mind:
         if not dream and previous and previous["notes"]:
             context["hypotheses"] = json.loads(previous["notes"])
         if not dream:
+            context["communication"] = profile
             # Rotate the memory query even when no event has arrived.
             seed = episodes[(local.toordinal() * 2 + int(local.hour >= 14)) % len(episodes)]
-            context["memory"] = scheduler.memory_bridge.query_context(seed["text"][:160])[:900]
+            context["memory"] = scheduler.memory_bridge.query_context(seed["text"][:160], limit=REFLECTION_CHARS)
         with self.repo.db.connect() as db:
             if not db.execute("INSERT OR IGNORE INTO reflection_runs(day,slot,scope,created,fingerprint) "
                               "VALUES(?,?,?,?,?)", (day, slot, scope, ts, digest)).rowcount:
@@ -250,6 +258,9 @@ class Mind:
             return "invalid", None
         if not now < item.check_at < item.expires_at <= now + timedelta(days=3):
             return "invalid", None
+        profile = Behavior(self.repo, self.config).profile(now)
+        if any(_similar(item.topic, topic) for topic in profile["less"]):
+            return "discouraged", None
         if any(_similar(item.topic, lp.topic) for lp in loops) or scheduler.router.muted(item.topic, None):
             return "duplicate", None
         self.config.apply_runtime_settings(self.repo.list_runtime_settings())
@@ -278,6 +289,8 @@ class Mind:
             'Procure uma conexão útil entre experiências, interesses e a passagem do tempo. '
             'Qual oportunidade concreta merece atenção hoje sem um pedido novo? Prefira uma investigação '
             'específica verificável em leitura (investigate) ou uma pergunta pessoal oportuna (social). '
+            'communication descreve reações, não ordens. Favoreça temas de liked sem repetir recent_topics. '
+            'Evite os de less. Considere timing se não houver uma janela mais útil. '
             'Use hypotheses apenas como pistas. Cite no motivo o projeto ou termo original do episódio. '
             'Evite assuntos já acompanhados ou resolvidos, saudações, cobranças e lembretes genéricos. '
             'Sem motivo forte, prefira {"initiative":null}. Senão escolha um momento futuro e validade '

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+from living_hermes.memory_bridge.sources import PROFILE_CHARS, PROFILE
 from typing import Callable
 
 from living_hermes.storage.repositories import StorageRepository
@@ -26,24 +27,28 @@ class MemoryBridge:
         repo: StorageRepository,
         memory_reader_fn: MemoryReaderFn,
         summarizer_fn: CardSummarizerFn | None = None,
+        bounded_reader_fn: Callable[..., str] | None = None,
     ) -> None:
+        self.bounded_reader_fn = bounded_reader_fn
         self.repo = repo
         self.memory_reader_fn = memory_reader_fn
         self.summarizer_fn = summarizer_fn
 
-    def query_context(self, query: str) -> str:
+    def query_context(self, query: str, *, limit: int | None = None) -> str:
         try:
-            return (self.memory_reader_fn(query) or "").strip()
+            if limit and self.bounded_reader_fn:
+                return self.bounded_reader_fn(query, limit=limit).strip()[:limit]
+            return (self.memory_reader_fn(query) or "").strip()[:limit]
         except Exception:
             return ""
 
-    def get_user_card(self, max_chars: int = 250, now: datetime | None = None) -> str:
-        raw = self.query_context("user profile location active projects preferences priorities")
+    def get_user_card(self, max_chars: int = PROFILE_CHARS, now: datetime | None = None) -> str:
+        raw = self.query_context(PROFILE)
         if not raw:
             cached = self.repo.get_memory_card()
             return cached["card_text"][:max_chars] if cached else ""
 
-        content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        content_hash = hashlib.sha256(f"{max_chars}:{raw}".encode("utf-8")).hexdigest()
         cached = self.repo.get_memory_card()
         if cached is not None and cached["content_hash"] == content_hash:
             return cached["card_text"][:max_chars]

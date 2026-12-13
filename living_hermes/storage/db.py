@@ -49,6 +49,25 @@ CREATE TABLE IF NOT EXISTS signals (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS communication_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    sent REAL NOT NULL,
+    topic TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    reaction TEXT,
+    responded REAL
+);
+CREATE INDEX IF NOT EXISTS communication_by_channel ON communication_history(channel,sent);
+
+CREATE TABLE IF NOT EXISTS communication_settings (
+    channel TEXT PRIMARY KEY,
+    tone TEXT NOT NULL DEFAULT 'natural',
+    detail TEXT NOT NULL DEFAULT 'auto',
+    pace TEXT NOT NULL DEFAULT 'normal',
+    learning INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS reflection_runs (
     day TEXT NOT NULL,
     slot TEXT NOT NULL,

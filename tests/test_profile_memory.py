@@ -31,3 +31,32 @@ def test_fallback_and_scope(tmp_path):
     for cfg in ({}, dict(CFG, plugins={"hermes-memory-store": {"scope": "chat"}})):
         isolated = ProfileMemory(tmp_path, ctx, cfg)
         assert not isolated.corpus() and not isolated.query("atlas")
+
+
+def test_budgets_reach_prompts(tmp_path, repo):
+    from living_hermes.memory_bridge.bridge import MemoryBridge
+    from living_hermes.decision.context_packer import ContextPacker
+    from living_hermes.investigator.agent_loop import ReadOnlyAgentInvestigator
+    from living_hermes.models import Signal
+    from datetime import datetime, timezone
+    folder = tmp_path / "memories"
+    folder.mkdir()
+    for name in ("USER.md", "MEMORY.md"):
+        (folder / name).write_text("atlas projetos " * 500)
+    ctx = SimpleNamespace(dispatch_tool=lambda *_: {"results": [{"content": "marcador " * 900}]})
+    source = ProfileMemory(tmp_path, ctx, CFG)
+    bridge = MemoryBridge(repo, source.query, bounded_reader_fn=source.query)
+    signal = Signal(signal_id="s", kind="loop_due", source="test")
+    card = bridge.get_user_card()
+    state = ContextPacker().pack_gate1(signal=signal, user_card=card, preferences=[],
+                                       matched_loops=[], now=datetime.now(timezone.utc))
+    memory = bridge.query_context("atlas")
+    reflection = bridge.query_context("atlas", limit=2400)
+    for value, cap in [(memory, 6000), (reflection, 2400), (state["user_card"], 900)]:
+        assert cap - 10 <= len(value) <= cap
+        assert all(label in value for label in ("USER.md", "MEMORY.md", "marcador"))
+    prompts = []
+    agent = ReadOnlyAgentInvestigator(lambda p: prompts.append(p) or '{"action":"final","summary":"Fim"}',
+                                      lambda *_: None, lambda: [])
+    agent({"signal": signal, "memory_context": memory})
+    assert "marcador" in prompts[0]

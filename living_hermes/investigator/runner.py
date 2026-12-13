@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from living_hermes.behavior import Behavior
 from living_hermes.config import LivingHermesConfig
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.models import InvestigationResult, OpenLoop, Signal
@@ -46,7 +47,13 @@ class HermesInvestigator:
         memory_context = self.memory_bridge.query_context(f"{signal.title} {' '.join(signal.entities)}")
         self.repo.increment_budget(date_key, llm_investigations=1)
 
+        behavior = Behavior(self.repo, self.config)
+        profile = {}
+        if behavior.cid and not urgent and signal.channel_id in (None, "", behavior.cid):
+            profile["style"] = behavior.profile(current)["style"]
         result = self.agent_step_fn({
+            "communication": profile,
+            "curiosity_steps": self.config.budgets.max_curiosity_steps,
             "signal": signal,
             "matched_loops": matched_loops,
             "memory_context": memory_context,

@@ -45,6 +45,7 @@ def test_idle_heartbeat_then_single_review(tmp_db, repo):
     sent = []
     s, calls = harness(tmp_db, repo, [proposal()], sent=sent,
                        reviews=[{"decision": "ask", "message": "Como foi o seminário?"}])
+    s.config.budgets.max_spontaneous_per_day = 1
     assert s.run_tick([], NOW)["reflection"] == "scheduled"
     assert len(intentions(repo)) == 1 and not sent
     assert calls[0][1] == "living-heartbeat"

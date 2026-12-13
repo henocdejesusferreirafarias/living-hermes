@@ -8,6 +8,9 @@ import re
 import sqlite3
 
 log = logging.getLogger("living_hermes.memory")
+PROFILE_CHARS = 900
+INVESTIGATION_CHARS = 6000
+REFLECTION_CHARS = 2400
 PROFILE = "user profile location active projects preferences priorities"
 
 
@@ -102,7 +105,7 @@ class ProfileMemory:
                 log.debug("read_memory unavailable: %s", type(exc).__name__)
         return [], "none"
 
-    def query(self, query):
+    def query(self, query, *, limit=None):
         profile = query == PROFILE
         words = _terms("nome prefere perfil projetos objetivos trabalho prioridade interesses" if profile else query)
         facts, source = self._provider("projetos objetivos prioridades interesses" if profile else query)
@@ -116,11 +119,26 @@ class ProfileMemory:
             ranked = _rank(lines, words)
             hits = [x for x in ranked if profile or words & _terms(x)]
             if hits:
-                parts.append(name + " " + " ".join(hits)[:65 if profile else 300])
+                parts.append((name, " ".join(dict.fromkeys(hits))))
         if facts:
-            parts.append("Facts " + " ".join(facts)[:80 if profile else 840])
+            parts.append(("Facts", " ".join(dict.fromkeys(facts))))
         log.info("memory query profile=%s source=%s hits=%d", profile, source, len(facts))
-        return _clean("\n".join(parts))[:250 if profile else 1500]
+        cap = PROFILE_CHARS if profile else INVESTIGATION_CHARS
+        if limit is not None:
+            cap = min(cap, max(0, limit))
+        # Reserve a share for each source, then redistribute unused space.
+        available = max(0, cap - sum(len(name)+2 for name, _ in parts))
+        shares = [0] * len(parts)
+        while available:
+            active = [i for i, (_, value) in enumerate(parts) if shares[i] < len(value)]
+            if not active:
+                break
+            chunk = max(1, available // len(active))
+            for i in active:
+                extra = min(chunk, available, len(parts[i][1])-shares[i])
+                shares[i] += extra
+                available -= extra
+        return _clean("\n".join(name+" "+value[:n] for (name, value), n in zip(parts, shares)))[:cap]
 
     def corpus(self):
         blocks = [f"[{name}]\n{text[:10000]}" for name, text in self._native()]

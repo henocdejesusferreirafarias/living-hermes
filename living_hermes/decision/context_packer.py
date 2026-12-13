@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 from typing import Any, Callable
 
+from living_hermes.memory_bridge.sources import PROFILE_CHARS
 from living_hermes.models import InvestigationResult, OpenLoop, PreferenceRule, Signal
 
 
@@ -146,7 +147,7 @@ class ContextPacker:
                 "entities": [_clip(e, 28) for e in signal.entities[:5]],
             },
             "matched_loops": loop_lines,
-            "user_card": _clip(user_card, 250),
+            "user_card": _clip(user_card, min(PROFILE_CHARS, max(250, self.max_state_chars - 1250))),
             "matched_prefs": _match_preferences(preferences, haystack, max_rules=3),
             "clock": ts.strftime("%Y-%m-%d %H:%M %a"),
         }

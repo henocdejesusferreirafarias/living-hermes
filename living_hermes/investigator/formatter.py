@@ -7,12 +7,20 @@ def render_proactive_message(
     result: InvestigationResult,
     action_note: str = "",
     approval_prompt: str = "",
+    detail: str = "auto",
 ) -> str:
     """Render an InvestigationResult into concise, honest, actionable proactive prose."""
     paragraphs: list[str] = [result.summary.strip()]
 
     if result.facts:
-        paragraphs.append(" ".join(f.strip() for f in result.facts if f.strip()))
+        seen = {result.summary.strip().casefold().rstrip(".")}
+        facts = []
+        for fact in result.facts:
+            key = fact.strip().casefold().rstrip(".")
+            if key and key not in seen:
+                seen.add(key)
+                facts.append(fact.strip())
+        paragraphs.append(("\n" if detail == "detalhado" else " ").join(facts))
 
     if result.unconfirmed_gaps:
         paragraphs.append(" ".join(g.strip() for g in result.unconfirmed_gaps if g.strip()))

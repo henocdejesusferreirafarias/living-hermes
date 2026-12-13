@@ -3,7 +3,6 @@ from __future__ import annotations
 import atexit
 import contextvars
 from contextlib import nullcontext
-from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -23,6 +22,8 @@ _CLI_SKILL_MD = Path(__file__).resolve().parent / "skills" / _CLI_SKILL_NAME / "
 
 from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
+from datetime import datetime, timezone
+from living_hermes.behavior import Behavior
 from living_hermes.commands import LivingCommands
 from living_hermes.config import LivingHermesConfig
 from living_hermes.decision.context_packer import ContextPacker
@@ -266,7 +267,10 @@ def register(ctx: Any) -> None:
         if callable(injector):
             if not channel_id or channel_id == "cli":
                 return False
+            behavior = Behavior(repo, config)
+            style = behavior.profile(datetime.now(timezone.utc))["style"] if behavior.cid == channel_id else ""
             directive = (
+                f"{style} "
                 "[Living Hermes — Aviso Proativo]\n"
                 "Você detectou um evento relevante em background. Comunique ao usuário em português "
                 "natural, direto e objetivo — como um assistente pessoal atento (sem mencionar "
@@ -286,7 +290,7 @@ def register(ctx: Any) -> None:
         return False
 
     agent_step = ReadOnlyAgentInvestigator(
-        llm_complete_fn=_llm_complete if _has_llm() else None,
+        llm_complete_fn=(lambda prompt: _llm_complete(prompt, "living-investigation")) if _has_llm() else None,
         tool_invoker_fn=_invoke_tool,
         tools_provider_fn=lambda: _discover_hermes_tools(ctx),
     )
@@ -296,7 +300,7 @@ def register(ctx: Any) -> None:
     probe_runner = ProbeRunner(repo, _invoke_tool, compiler)
     bus = SignalBus(repo)
     loops = OpenLoopManager(repo)
-    memory = MemoryBridge(repo, sources.query)
+    memory = MemoryBridge(repo, sources.query, bounded_reader_fn=sources.query)
     memory_sweeper = MemorySweeper(
         repo=repo,
         loops=loops,

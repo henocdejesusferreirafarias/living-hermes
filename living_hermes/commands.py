@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from pydantic import ValidationError
 
+from living_hermes.behavior import Behavior
 from living_hermes.config import AutonomyCategoryConfig, LivingHermesConfig
 from living_hermes.cognition import mind_status
 from living_hermes.delivery.feedback import FeedbackInterpreter
@@ -56,6 +57,9 @@ class LivingCommands:
         self._sync_runtime()
         parts = raw_args.strip().split()
         sub = parts[0].lower() if parts else "status"
+
+        if sub in {"perfil", "feedback"}:
+            return Behavior(self.repo, self.config).command(sub, [x.lower() for x in parts[1:]], channel_id)
 
         if sub == "mind":
             return mind_status(self.repo, self.config, parts[1:], channel_id)
@@ -166,7 +170,7 @@ class LivingCommands:
                 channel_id, "", f"{phrase} {parts[1]}"
             ) or "Assunto indisponível neste canal."
 
-        return "Uso: `/living <status|mind|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
+        return "Uso: `/living <status|perfil|feedback|mind|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
 
     def handle_tool_status(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         return json.dumps({"status": self.handle_slash("status")})

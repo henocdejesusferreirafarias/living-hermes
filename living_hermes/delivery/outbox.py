@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 
+from living_hermes.behavior import Behavior
 from living_hermes.models import InvestigationResult, PendingApproval
 
 log = logging.getLogger("living_hermes.outbox")
@@ -104,6 +105,10 @@ class Outbox:
                 not self.config.budgets.max_reflections_per_day
             ):
                 return finish("cancelled", "mind_disabled")
+            if loop and loop.loop_id.startswith("loop-mind-"):
+                delay = Behavior(self.repo, self.config).delivery_delay(now)
+                if delay:
+                    return finish("pending", "spontaneous_spacing", delay)
             if data["version"] and loop.updated_at.isoformat() != data["version"]:
                 return finish("cancelled", "rescheduled")
             if self.router.muted(data["topic"], loop):
@@ -164,6 +169,8 @@ class Outbox:
                     db.execute("UPDATE open_loops SET status='resolved' WHERE loop_id=? AND status='open'",
                                (loop.loop_id,))
             finish("sent", "accepted")
+            if not urgent and not approval:
+                Behavior(self.repo, self.config).record(delivered, data["topic"], loop, now)
             return delivered
         except Exception as exc:
             log.warning("Outbox %s: %s", uid[:12], type(exc).__name__)
