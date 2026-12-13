@@ -56,6 +56,17 @@ class LivingCommands:
         parts = raw_args.strip().split()
         sub = parts[0].lower() if parts else "status"
 
+        if sub == "queues":
+            with self.repo.db.connect() as db:
+                lines = []
+                for label, table in (("Entrada", "event_inbox"), ("Saída", "message_outbox")):
+                    rows = db.execute(f"SELECT state,count(*) FROM {table} GROUP BY state")
+                    lines.append(label + " · " + (", ".join(f"{k}={v}" for k, v in rows) or "vazia"))
+                rows = db.execute("SELECT reason,count(*) FROM message_outbox "
+                                  "WHERE state='pending' GROUP BY reason")
+                lines.extend(f"{k or 'aguardando'} · {v}" for k, v in rows)
+                return "\n".join(lines)
+
         if sub == "status":
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             budget = self.repo.get_budget(today)
@@ -151,7 +162,7 @@ class LivingCommands:
                 channel_id, "", f"{phrase} {parts[1]}"
             ) or "Assunto indisponível neste canal."
 
-        return "Uso: `/living <status|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
+        return "Uso: `/living <status|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
 
     def handle_tool_status(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         return json.dumps({"status": self.handle_slash("status")})

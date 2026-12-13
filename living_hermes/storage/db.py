@@ -49,6 +49,33 @@ CREATE TABLE IF NOT EXISTS signals (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS event_inbox (
+    signal_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'pending',
+    ready REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claim TEXT
+);
+CREATE INDEX IF NOT EXISTS inbox_ready ON event_inbox(state,ready);
+
+CREATE TABLE IF NOT EXISTS message_outbox (
+    message_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'pending',
+    payload TEXT NOT NULL,
+    loop_id TEXT,
+    channel TEXT,
+    urgent INTEGER NOT NULL,
+    created REAL NOT NULL,
+    ready REAL NOT NULL,
+    expires REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    sent REAL
+);
+CREATE INDEX IF NOT EXISTS outbox_ready ON message_outbox(state,ready);
+CREATE INDEX IF NOT EXISTS outbox_loop ON message_outbox(loop_id,state);
+CREATE INDEX IF NOT EXISTS outbox_sent ON message_outbox(channel,sent);
+
 CREATE TABLE IF NOT EXISTS planning_queue (
     signal_id TEXT PRIMARY KEY,
     channel_id TEXT NOT NULL,

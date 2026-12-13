@@ -148,13 +148,12 @@ class SignalBus:
             metadata={"platform": platform, "is_short_continuation": short_cont},
             created_at=ts,
         )
-        self.repo.save_signal(sig)
         return sig
 
     def from_due_loop(self, loop: OpenLoop, now: datetime | None = None) -> Signal:
         ts = now or datetime.now(timezone.utc)
         sig = Signal(
-            signal_id=f"due-{loop.loop_id}-{int(ts.timestamp())}",
+            signal_id=f"due-{loop.loop_id}-{int((loop.next_check_at or ts).timestamp()*1000000)}",
             source=f"loop:{loop.loop_id}",
             kind="loop_due",
             channel_id=loop.origin_channel,
@@ -162,8 +161,7 @@ class SignalBus:
             title=loop.topic,
             body=loop.summary,
             entities=list(loop.entities),
-            metadata={"loop_id": loop.loop_id, "loop_kind": loop.kind},
+            metadata={"loop_id": loop.loop_id, "loop_kind": loop.kind, "scheduled": loop.next_check_at.isoformat() if loop.next_check_at else None},
             created_at=ts,
         )
-        self.repo.save_signal(sig)
         return sig

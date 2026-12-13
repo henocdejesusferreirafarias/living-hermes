@@ -155,6 +155,8 @@ class Planner:
 
     def review(self, loop, now, scheduler):
         """A fresh decision is mandatory, including when no external news is expected."""
+        if scheduler.outbox.waiting(loop):
+            return "queued"
         if self._muted(loop.topic) or loop.last_notified_at:
             self._close(loop, now)
             return "closed"
@@ -224,7 +226,11 @@ class Planner:
         current = self.repo.get_loop(loop.loop_id)
         if not current or current.status != "open" or current.updated_at != loop.updated_at:
             return "changed"
-        delivered = scheduler.router.deliver(loop.topic, message, loop=loop, now=now)
+        delivered = scheduler.outbox.submit(
+            f"{loop.loop_id}:{loop.updated_at.isoformat()}", loop.topic, message, now, loop=loop
+        )
+        if scheduler.outbox.waiting(loop):
+            return "queued"
         if delivered or self.config.mode == "shadow":
             self._close(loop, now)
             return "sent" if delivered else "shadow"

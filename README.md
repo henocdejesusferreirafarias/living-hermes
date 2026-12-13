@@ -53,3 +53,12 @@ Antes de falar, o agente reavalia as conversas recentes e as memórias relevante
 - Aprovações expiram em 24 horas. Confirme no canal de entrega com `pode fazer apr-ID` ou `/living approve apr-ID`. Recuse com `cancelar apr-ID` ou `/living reject apr-ID`. Uma resposta sem ID não executa ações.
 - O identificador do canal protege contra respostas em outro chat. Não distingue pessoas no mesmo grupo. Use um canal privado para aprovações.
 - O registro da aprovação é consumido antes da execução para impedir repetição. Se houver falha, confira `/living audit` antes de solicitar nova tentativa.
+
+## Filas de entrada e saída
+
+O comando /living queues mostra contagens por estado e motivos de adiamento, sem conteúdo de mensagens. O SQLite do perfil guarda os eventos novos e os avisos pendentes. A instalação não reprocessa o histórico anterior.
+
+- Entrada. A coleta registra o item e seu sinal na mesma transação. O ciclo lê até 32 eventos. Agrupa até quatro sinais pendentes do mesmo canal em uma janela de 15 minutos quando compartilham um código de tarefa (ABC-123) ou URL de issue ou PR do GitHub. Conversas continuam com triagem imediata e planejamento em lote. Aprovações não passam pelo agrupamento.
+- Saída. O prazo é de até 24 horas, limitado pela validade da pendência e da aprovação. Avisos comuns têm intervalo mínimo de cinco minutos por canal principal. Urgências podem usar a reserva configurada. Antes de entregar, o sistema verifica silêncio, limites, assunto silenciado, destino e validade. Uma atualização substitui um aviso comum ainda pendente da mesma pendência. Um pedido de aprovação só é habilitado quando o gateway aceita o envio.
+- Recuperação. Eventos interrompidos antes de efeitos externos podem voltar após dez minutos. Uma recusa explícita do gateway permite até três novas tentativas após 2, 4 e 8 minutos. Uma falha ambígua durante o envio ou a execução fica em estado uncertain para conferência manual. O estado sent indica aceite pelo gateway, sem garantia de leitura ou confirmação de cada destinatário em uma transmissão. O modo shadow não envia nem libera a fila live.
+- Custo. Consultar as filas não chama modelos. Uma descoberta adiada por restrições de horário ou limite pode passar por nova avaliação do Jev antes da entrega. O conteúdo de uma mensagem concluída, cancelada ou expirada é removido da fila de saída.

@@ -18,6 +18,8 @@ from living_hermes.decision.context_packer import ContextPacker
 from living_hermes.decision.engine import DecisionEngine
 from living_hermes.decision.policy_gate import PolicyGate
 from living_hermes.delivery.feedback import FeedbackInterpreter
+from living_hermes.delivery.outbox import Outbox
+from living_hermes.signals.inbox import Inbox
 from living_hermes.delivery.router import OmnichannelRouter
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.formatter import render_proactive_message
@@ -79,19 +81,37 @@ def _is_standalone_otp_signal(signal: Signal) -> bool:
 
 
 def _coalesce_probe_signals(signals: list[Signal]) -> list[Signal]:
-    """Merge correlated same-tick probe signals (e.g. Spotify login + OTP) into 1 signal."""
+    """Correlate pending events by explicit reference, keeping channel boundaries."""
     if len(signals) <= 1:
         return signals
-    grouped: dict[tuple[str, str], list[Signal]] = {}
-    order: list[tuple[str, str]] = []
+    grouped: dict[tuple, list[Signal]] = {}
+    order = []
     passthrough: list[Signal] = []
 
     for sig in signals:
         brand = _extract_brand_key(sig)
-        if not brand or sig.kind not in {"email", "calendar", "repo", "tasks", "feed"}:
+        if sig.kind not in {"email", "calendar", "repo", "tasks", "feed"}:
             passthrough.append(sig)
             continue
-        key = (sig.kind, brand)
+        refs = set(re.findall(
+            r"\b[A-Z][A-Z0-9]{1,14}-\d{1,9}\b|github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+\b",
+            f"{sig.title} {sig.url} {sig.body[:800]}",
+        ))
+        if len(refs) == 1 and not _is_standalone_otp_signal(sig):
+            group = ("reference", next(iter(refs)).casefold())
+        elif brand and sig.kind == "email" and (
+            _is_standalone_otp_signal(sig) or _REAL_SECURITY_EVENT_RE.search(sig.title)
+        ):
+            group = ("security", brand)
+        else:
+            passthrough.append(sig)
+            continue
+        key = (sig.channel_id, group)
+        # Bound both the time span and the size of a single investigation.
+        if key in grouped and (len(grouped[key]) >= 4 or
+                               abs((sig.created_at - grouped[key][0].created_at).total_seconds()) > 900):
+            passthrough.append(sig)
+            continue
         if key not in grouped:
             grouped[key] = []
             order.append(key)
@@ -104,11 +124,14 @@ def _coalesce_probe_signals(signals: list[Signal]) -> list[Signal]:
             merged_out.append(bucket[0])
             continue
         # Prioritize non-OTP signal as primary so e.g. "Novo login no Spotify" leads over the OTP code
-        bucket_sorted = sorted(bucket, key=lambda s: (1 if _is_standalone_otp_signal(s) else 0))
+        if all(_is_standalone_otp_signal(s) for s in bucket):
+            merged_out.extend(bucket)
+            continue
+        bucket_sorted = sorted(bucket, key=lambda s: (_is_standalone_otp_signal(s), s.signal_id))
         primary = bucket_sorted[0]
         extra = len(bucket_sorted) - 1
         combined_parts = [
-            f"[Evento {idx}] {s.title} (de {s.actor or s.source}): {s.body[:800]}"
+            f"[Evento {idx} {s.kind}] {s.title[:100]} ({s.source[:50]}): {s.body[:340]}"
             for idx, s in enumerate(bucket_sorted, start=1)
         ]
         merged_entities = list(dict.fromkeys(e for s in bucket_sorted for e in s.entities))[:12]
@@ -178,6 +201,8 @@ class LivingScheduler:
         self.investigator = investigator
         self.executor = executor
         self.router = router
+        self.inbox = Inbox(repo)
+        self.outbox = Outbox(router, self._recheck)
         self.feedback = feedback
         self.selector = selector
         self.memory_sweeper = memory_sweeper
@@ -260,6 +285,7 @@ class LivingScheduler:
         signal: Signal,
         now: datetime | None = None,
         loops_only: bool = False,
+        claim: str | None = None,
     ) -> dict[str, Any]:
         current = now or datetime.now(timezone.utc)
         date_key = current.strftime("%Y-%m-%d")
@@ -270,13 +296,15 @@ class LivingScheduler:
         if is_due_loop and (not due_loop or due_loop.status != "open" or due_loop.origin_source == "initiative"):
             return {"signal_id": signal.signal_id, "status": "stale_loop"}
 
+        scheduled = signal.metadata.get("scheduled")
+        if scheduled and due_loop and (not due_loop.next_check_at or due_loop.next_check_at.isoformat() != scheduled):
+            return {"signal_id": signal.signal_id, "status": "rescheduled"}
+
         if _is_standalone_otp_signal(signal):
             self.repo.save_signal(signal, status="ignore_otp")
             return {"signal_id": signal.signal_id, "status": "ignore_otp"}
 
         if self.repo.get_budget(date_key)["jev_calls"] >= self.config.budgets.max_jev_calls_per_day:
-            if due_loop is not None:
-                self._advance_due_loop(due_loop, current)
             return {"signal_id": signal.signal_id, "status": "jev_budget_exhausted"}
 
         matched_loops = [due_loop] if due_loop else self.loops.match_top_k(signal, k=5, now=current)
@@ -334,8 +362,6 @@ class LivingScheduler:
         urgent = g1.urgency == "urgent_interrupt"
         finding = self.investigator.investigate(signal, matched_loops, urgent=urgent, now=current)
         if finding is None:
-            if is_due_loop and active_loop is not None:
-                self._advance_due_loop(active_loop, current)
             return {"signal_id": signal.signal_id, "status": "investigation_budget_exhausted"}
 
         if finding.next_check_at and (not finding.next_check_at.tzinfo or finding.next_check_at <= current):
@@ -353,12 +379,12 @@ class LivingScheduler:
                     "delivered_to": [],
                     "loop_id": active_loop.loop_id,
                 }
-        elif is_due_loop and active_loop is not None:
-            self._advance_due_loop(active_loop, current, next_check_at=finding.next_check_at)
-        elif finding.next_check_at is not None and active_loop is not None:
+        elif not is_due_loop and finding.next_check_at is not None and active_loop is not None:
             self.loops.snooze_loop(active_loop.loop_id, until=finding.next_check_at, now=current)
 
         if not finding.has_new_info and finding.proposed_action is None:
+            if is_due_loop and active_loop:
+                self._advance_due_loop(active_loop, current, next_check_at=finding.next_check_at)
             return {
                 "signal_id": signal.signal_id,
                 "status": "no_new_info",
@@ -367,31 +393,16 @@ class LivingScheduler:
             }
 
         # Layer 1 — Gate 2 (Policy & Delivery)
-        usage = self.repo.get_budget(date_key)
-        last_ch = self.repo.get_last_active_channel()
-        hrs_since = None
-        if active_loop and active_loop.last_notified_at:
-            hrs_since = round((current - active_loop.last_notified_at).total_seconds() / 3600.0, 1)
-        g2_state = self.packer.pack_gate2(
-            finding=finding,
-            delivery_ctx={
-                "local_hour": self._local_hour(current),
-                "in_quiet_hours": self.router.is_quiet_hours(current),
-                "sent_today": usage["notifications_sent"],
-                "daily_cap": self.config.budgets.max_notifications_per_day,
-                "hrs_since_topic_msg": hrs_since,
-                "last_channel": last_ch.channel_id if last_ch else "",
-            },
-            preferences=prefs,
-        )
-        self.repo.increment_budget(date_key, jev_calls=1)
-        g2 = self.decision_engine.evaluate_gate2(g2_state)
-
+        g2 = self._gate2(finding, active_loop, current)
+        if signal.metadata.get("coalesced_count", 1) > 1:
+            g2.auto_execute_safe = False
         outcome = self.policy_gate.evaluate_action(finding.proposed_action, g2)
         action_note = ""
         pending_approval: PendingApproval | None = None
 
         if outcome.decision == "auto_execute" and finding.proposed_action is not None:
+            if claim:
+                self.inbox.fence(claim)
             audit = self.executor.execute(finding.proposed_action, jev_confidence=outcome.confidence, now=current)
             action_note = f"Ação executada automaticamente ({audit.audit_id}): {audit.result_summary}"
         elif outcome.decision == "ask_approval" and finding.proposed_action is not None:
@@ -410,20 +421,21 @@ class LivingScheduler:
             pending_approval.expires_at = current + timedelta(hours=24)
 
         delivered: list[str] = []
-        if g2.should_notify_now or pending_approval is not None or urgent:
+        target_loop = None if finding.resolve_loop else active_loop
+        blocked = self.router.blocked(current, target_loop, urgent)
+        review = (not g2.should_notify_now and not urgent and not pending_approval and
+                  blocked and finding.has_new_info and not finding.proposed_action)
+        if g2.should_notify_now or pending_approval is not None or urgent or review:
             rendered = render_proactive_message(finding, action_note=action_note)
-            delivered = self.router.deliver(
-                topic=finding.topic,
-                text=rendered,
-                urgent=urgent,
-                approval=pending_approval,
-                loop=active_loop,
-                now=current,
+            delivered = self.outbox.submit(
+                signal.signal_id, finding.topic, rendered, current, urgent=urgent,
+                approval=pending_approval, loop=target_loop, review=finding if review else None,
             )
 
-        if pending_approval and delivered and self.config.mode == "live":
-            pending_approval.channel_id = delivered[0]
-            self.repo.save_approval(pending_approval)
+        if is_due_loop and active_loop and not finding.resolve_loop:
+            latest = self.repo.get_loop(active_loop.loop_id)
+            if latest and latest.status == "open" and latest.next_check_at == active_loop.next_check_at:
+                self._advance_due_loop(latest, current, next_check_at=finding.next_check_at)
 
         return {
             "signal_id": signal.signal_id,
@@ -432,6 +444,34 @@ class LivingScheduler:
             "delivered_to": delivered,
             "loop_id": active_loop.loop_id if active_loop else None,
         }
+
+    def _recheck(self, finding, loop, current):
+        usage = self.repo.get_budget(current.date().isoformat())
+        if usage["jev_calls"] >= self.config.budgets.max_jev_calls_per_day:
+            return None
+        return self._gate2(finding, loop, current).should_notify_now
+
+    def _gate2(self, finding, active_loop, current):
+        date_key = current.date().isoformat()
+        usage = self.repo.get_budget(date_key)
+        last_ch = self.repo.get_last_active_channel()
+        hrs_since = None
+        if active_loop and active_loop.last_notified_at:
+            hrs_since = round((current - active_loop.last_notified_at).total_seconds() / 3600.0, 1)
+        g2_state = self.packer.pack_gate2(
+            finding=finding,
+            delivery_ctx={
+                "local_hour": self._local_hour(current),
+                "in_quiet_hours": self.router.is_quiet_hours(current),
+                "sent_today": usage["notifications_sent"],
+                "daily_cap": self.config.budgets.max_notifications_per_day,
+                "hrs_since_topic_msg": hrs_since,
+                "last_channel": last_ch.channel_id if last_ch else "",
+            },
+            preferences=self.repo.list_preferences(),
+        )
+        self.repo.increment_budget(date_key, jev_calls=1)
+        return self.decision_engine.evaluate_gate2(g2_state)
 
     def ingest_conversation(
         self,
@@ -468,11 +508,8 @@ class LivingScheduler:
         )
         if self.config.paused:
             return {"handled_as_feedback": False, "status": "paused"}
-        result = self.process_signal(sig, now=current, loops_only=True)
-        if self.planner:
-            tracked = self.repo.get_loop(result["loop_id"]) if result.get("loop_id") else None
-            if not tracked or tracked.kind not in {"web_watch", "price_watch"}:
-                self.planner.enqueue(sig, tracked.loop_id if tracked else None)
+        self.repo.enqueue_signal(sig)
+        result = self.inbox.process(self, sig, current)
         return {"handled_as_feedback": False, **result}
 
     def run_tick(
@@ -495,6 +532,7 @@ class LivingScheduler:
             return {"skipped": "lease_held"}
 
         try:
+            released = self.outbox.flush(current)
             diff = self.watcher.scan(tools, force=force_rescan)
             candidates = diff.added_read_candidates
             if self.selector is not None and candidates:
@@ -525,13 +563,15 @@ class LivingScheduler:
                     swept_loops = []
 
             tools_by_name = {t.name: t for t in tools}
-            raw_probe_signals = self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name)
-            probe_signals = _coalesce_probe_signals(raw_probe_signals)
+            # Built-in probes enqueue atomically. External runners may only return signals.
+            for signal in self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name):
+                self.repo.enqueue_signal(signal)
             due = self.loops.get_due_loops(now=current)
-            due_signals = [self.signal_bus.from_due_loop(lp, now=current) for lp in due
-                           if lp.origin_source != "initiative"]
-
-            outcomes = [self.process_signal(sig, now=current) for sig in [*probe_signals, *due_signals]]
+            for loop in due:
+                if loop.origin_source != "initiative":
+                    self.repo.enqueue_signal(self.signal_bus.from_due_loop(loop, now=current))
+            pending = _coalesce_probe_signals(self.inbox.ready(current))
+            outcomes = [self.inbox.process(self, sig, current) for sig in pending]
             if self.planner and self.config.budgets.max_planning_calls_per_day:
                 for loop in sorted((lp for lp in due if lp.origin_source == "initiative"),
                                    key=lambda lp: lp.next_check_at)[:3]:
@@ -553,6 +593,7 @@ class LivingScheduler:
                 "paused_probes": diff.paused_probes,
                 "memory_swept_loops": swept_loops,
                 "signals_processed": len(outcomes),
+                "outbox_deliveries": len(released),
                 "outcomes": outcomes,
             }
             if compile_errors:

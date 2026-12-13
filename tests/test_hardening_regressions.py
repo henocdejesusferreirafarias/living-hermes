@@ -183,7 +183,8 @@ def test_shadow_mode_does_not_persist_armed_pending_approval(tmp_db: DatabaseMan
     sched.process_signal(sig, now=now)
     assert repo.list_pending_approvals(now=now) == []
     sched.router.send_fn = lambda *args: True
-    sched.process_signal(sig, now=now)
+    assert sched.outbox.flush(now + timedelta(seconds=60)) == []
+    assert sched.outbox.flush(now + timedelta(seconds=120)) == ["telegram:1"]
     pending = repo.list_pending_approvals(now=now)
     assert len(pending) == 1
     assert pending[0].channel_id == "telegram:1"

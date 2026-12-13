@@ -122,17 +122,28 @@ class StorageRepository:
             row = conn.execute("SELECT * FROM probes WHERE probe_id = ?", (probe_id,)).fetchone()
         return self._row_to_probe(row) if row else None
 
-    def mark_item_seen(self, probe_id: str, item_hash: str, now: datetime | None = None) -> bool:
-        """Returns True if item is newly seen (not previously recorded), False if duplicate."""
-        ts = (now or datetime.now(timezone.utc)).isoformat()
+    def enqueue_signal(self, signal: Signal, seen=None) -> bool:
+        """Record source deduplication, signal and pending work in one transaction."""
         with self.db.connect() as conn:
-            cursor = conn.execute(
-                "INSERT OR IGNORE INTO seen_items (probe_id, item_hash, first_seen_at) VALUES (?, ?, ?)",
-                (probe_id, item_hash, ts),
+            conn.execute("BEGIN IMMEDIATE")
+            if seen and not conn.execute(
+                "INSERT OR IGNORE INTO seen_items(probe_id,item_hash,first_seen_at) VALUES(?,?,?)",
+                (*seen, signal.created_at.isoformat()),
+            ).rowcount:
+                return False
+            if not conn.execute(
+                "INSERT OR IGNORE INTO event_inbox(signal_id,ready) VALUES(?,?)",
+                (signal.signal_id, signal.created_at.timestamp()),
+            ).rowcount:
+                return False
+            conn.execute(
+                "INSERT OR IGNORE INTO signals(signal_id,source,kind,channel_id,payload_json,"
+                "entities_json,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (signal.signal_id, signal.source, signal.kind, signal.channel_id,
+                 signal.model_dump_json(), json.dumps(signal.entities), "new", signal.created_at.isoformat()),
             )
-            return cursor.rowcount > 0
+            return True
 
-    # --- Signals ---
     def save_signal(self, signal: Signal, gate1: Gate1Decision | None = None, status: str = "new") -> None:
         with self.db.connect() as conn:
             conn.execute(

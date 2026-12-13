@@ -105,8 +105,6 @@ class ProbeRunner:
                 url = str(extract_by_path(item, recipe.field_map.url) or "") if recipe.field_map.url else ""
 
                 item_hash = hashlib.sha256(f"{probe.probe_id}:{item_id}".encode("utf-8")).hexdigest()
-                if not self.repo.mark_item_seen(probe.probe_id, item_hash, now=now):
-                    continue
 
                 if recipe.cursor_strategy == "timestamp" and ts:
                     if latest_cursor is None or ts > latest_cursor:
@@ -125,8 +123,8 @@ class ProbeRunner:
                     metadata={"probe_id": probe.probe_id, "item_id": str(item_id), "item_ts": ts},
                     created_at=now,
                 )
-                self.repo.save_signal(sig)
-                signals.append(sig)
+                if self.repo.enqueue_signal(sig, (probe.probe_id, item_hash)):
+                    signals.append(sig)
 
             probe.cursor_value = latest_cursor
             probe.consecutive_failures = 0
@@ -155,7 +153,7 @@ class ProbeRunner:
                     metadata={"alert_type": "auth_error", "probe_id": probe.probe_id},
                     created_at=now,
                 )
-                self.repo.save_signal(alert)
+                self.repo.enqueue_signal(alert)
                 return [alert]
 
             probe.consecutive_failures += 1

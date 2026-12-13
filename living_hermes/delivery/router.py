@@ -68,6 +68,42 @@ class OmnichannelRouter:
         last = self.repo.get_last_active_channel()
         return [last] if last else []
 
+    def destinations(self, urgent, loop):
+        delivery = self.config.delivery
+        if loop and loop.origin_source == "initiative" and not (
+            delivery.routing_strategy == "pinned" and delivery.pinned_channel
+        ):
+            return [ch for ch in self.repo.list_channels() if ch.channel_id == loop.origin_channel]
+        return self.resolve_target_channels(urgent)
+
+    def muted(self, topic, loop):
+        return any(rule.rule_type == "mute" and rule.match_pattern and
+                   any(t.casefold().startswith(rule.match_pattern.casefold())
+                       for t in (topic, loop.topic if loop else ""))
+                   for rule in self.repo.list_preferences())
+
+    def blocked(self, current, loop, urgent):
+        date_key = current.strftime("%Y-%m-%d")
+        # Quiet hours check
+        if self.is_quiet_hours(current) and not (urgent and self.config.delivery.urgent_bypasses_quiet_hours):
+            return "quiet"
+
+        # Per-topic cooldown check
+        if loop is not None and loop.last_notified_at is not None and not urgent:
+            elapsed_hours = (current - loop.last_notified_at).total_seconds() / 3600.0
+            if elapsed_hours < self.config.delivery.min_hours_between_topic_messages:
+                return "cooldown"
+
+        # Daily cap check (with urgent safety quota)
+        usage = self.repo.get_budget(date_key)
+        cap = self.config.budgets.max_notifications_per_day + (
+            self.config.budgets.urgent_reserved_quota if urgent else 0
+        )
+        if usage["notifications_sent"] >= cap:
+            return "daily_cap"
+
+        return None
+
     def deliver(
         self,
         topic: str,
@@ -76,31 +112,12 @@ class OmnichannelRouter:
         approval: PendingApproval | None = None,
         loop: OpenLoop | None = None,
         now: datetime | None = None,
+        allow_fallback: bool = True,
     ) -> list[str]:
         current = now or datetime.now(timezone.utc)
         date_key = current.strftime("%Y-%m-%d")
 
-        if any(r.rule_type == "mute" and r.match_pattern and
-               any(t.casefold().startswith(r.match_pattern.casefold()) for t in
-                   [topic, loop.topic if loop else ""]) for r in self.repo.list_preferences()):
-            return []
-
-        # Quiet hours check
-        if self.is_quiet_hours(current) and not (urgent and self.config.delivery.urgent_bypasses_quiet_hours):
-            return []
-
-        # Per-topic cooldown check
-        if loop is not None and loop.last_notified_at is not None and not urgent:
-            elapsed_hours = (current - loop.last_notified_at).total_seconds() / 3600.0
-            if elapsed_hours < self.config.delivery.min_hours_between_topic_messages:
-                return []
-
-        # Daily cap check (with urgent safety quota)
-        usage = self.repo.get_budget(date_key)
-        cap = self.config.budgets.max_notifications_per_day + (
-            self.config.budgets.urgent_reserved_quota if urgent else 0
-        )
-        if usage["notifications_sent"] >= cap:
+        if self.muted(topic, loop) or self.blocked(current, loop, urgent):
             return []
 
         strategy = self.config.delivery.routing_strategy
@@ -110,7 +127,7 @@ class OmnichannelRouter:
         )
         is_strict_pinned = strategy == "pinned" and bool(self.config.delivery.pinned_channel)
         targets = self.resolve_target_channels(urgent=urgent)
-        if not is_multi_target and not is_strict_pinned:
+        if allow_fallback and not is_multi_target and not is_strict_pinned:
             # Build ordered fallback list for last_active mode so if an ephemeral local/desktop session is refused
             # by the gateway (send_fn returns False), delivery automatically cascades to the next active channel.
             seen_ids = {t.channel_id for t in targets}
