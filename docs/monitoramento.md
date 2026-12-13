@@ -76,6 +76,8 @@ O alias deve aparecer no objetivo junto com um termo público reconhecido, como 
 3. A primeira leitura guarda até 500 assinaturas de links e títulos. A leitura normal ocorre a cada quatro horas, sem inferência do plugin. Uma mudança antecipa a próxima para uma hora. Falhas geram espera progressiva e três falhas provocam nova descoberta.
 4. Um link novo ou renomeado gera uma intenção de investigação. A revisão pode cancelar ou adiar. A busca precisa retornar o endereço exato para o resultado avançar. A correspondência da URL não garante que o modelo interpretou o conteúdo corretamente. Horários, orçamento e intervalos de envio continuam valendo.
 
+Se nenhum índice puder ser lido, o estado `search` identifica uma alternativa. O monitor compara até dois resultados relevantes do buscador a cada oito horas no domínio autorizado. A primeira amostra é silenciosa. Mudanças de classificação podem gerar candidatos antigos para revisão. O buscador pode consumir cota própria. O estado `search_retry` indica falha ao renovar essa amostra.
+
 O monitor acompanha índices de links. Ele pode perder edições internas de documentos com título e endereço estáveis, páginas dinâmicas ou publicações ainda não indexadas pelo buscador. Desativar as reflexões com `/living mind off` interrompe essa camada. As receitas das integrações continuam funcionando.
 
 [Testes de sensores](../tests/test_sensors.py) · [Testes de receitas](../tests/test_probes.py)

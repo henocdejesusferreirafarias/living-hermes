@@ -105,7 +105,7 @@ def discover(invoke, domain, keywords):
         if url and not url.lower().endswith((".pdf", ".zip", ".docx")):
             score = len(terms(str(row.get("title"))+" "+urlsplit(url).path) & keywords)
             choices.append((score, url))
-    return [url for _, url in sorted(choices, reverse=True)]
+    return [url for score, url in sorted(choices, reverse=True) if score]
 
 
 def capture(repo, config, signal, text, now):
@@ -174,8 +174,9 @@ def tick(scheduler, now, tools, read=fetch):
     url, digest, failures = watch["url"], watch["digest"], watch["failures"]
     current = json.loads(digest or "[]")
     changed = 0
+    via_search = watch["state"] in {"search", "search_pending", "search_retry"}
     try:
-        if url:
+        if url and not via_search:
             candidates = [url]
         elif "web_search" in tools:
             candidates = discover(scheduler.probe_runner.tool_invoker_fn, domain, keywords)[:2]
@@ -184,7 +185,7 @@ def tick(scheduler, now, tools, read=fetch):
         words = terms(goal["topic"]) | keywords
         words |= {word.rstrip("s") for word in keywords}
         words.discard(domain.split(".")[0])
-        for candidate in candidates:
+        for candidate in ([] if via_search else candidates):
             try:
                 index = Index(candidate, domain, words)
                 index.feed(read(candidate))
@@ -194,20 +195,32 @@ def tick(scheduler, now, tools, read=fetch):
             except Exception:
                 continue
         else:
-            raise ValueError("no usable index")
+            if not via_search and url and failures < 2:
+                raise ValueError("temporary outage")
+            if url and not via_search:
+                candidates = discover(scheduler.probe_runner.tool_invoker_fn, domain, keywords)[:2]
+            if not candidates:
+                raise ValueError("no usable index")
+            if not via_search:
+                current = []  # Different evidence surface, never replay old search results.
+            via_search = True
+            url = "https://"+domain+"/"
+            index = Index(url, domain, words)
+            index.items = {sha256(link.encode()).hexdigest(): link for link in candidates}
+        pending_state = "search_pending" if via_search else "pending"
         additions = sorted(set(index.items)-set(current)) if current else []
         if additions and not scheduler.router.is_quiet_hours(now):
             with repo.db.connect() as db:
                 busy = db.execute("SELECT 1 FROM signals WHERE kind='conversation' AND channel_id=? "
                                   "AND created_at>? LIMIT 1", (cid, (now-timedelta(minutes=30)).isoformat())).fetchone()
             if busy:
-                return _save(repo, watch, now, url, digest, 0, "pending", 1800)
+                return _save(repo, watch, now, url, digest, 0, pending_state, 1800)
         elif additions:
-            return _save(repo, watch, now, url, digest, 0, "pending", 3600)
+            return _save(repo, watch, now, url, digest, 0, pending_state, 3600)
         if additions:
             if any(lp.origin_channel == cid and lp.loop_id.startswith("loop-mind-web-"+key+"-")
                    for lp in repo.list_loops("open")):
-                return _save(repo, watch, now, url, digest, 0, "pending", 1800)
+                return _save(repo, watch, now, url, digest, 0, pending_state, 1800)
             link = index.items[additions[0]]
             intent = dict(topic=goal["topic"], reason="Verificar mudança na fonte oficial ligada ao objetivo. "
                           "Compare com a decisão anterior. Só comunique uma novidade relevante e confirmada.",
@@ -223,12 +236,14 @@ def tick(scheduler, now, tools, read=fetch):
         # Keep other additions eligible for later review rather than silently consuming them.
         digest = json.dumps(list(dict.fromkeys([additions[0], *current]))[:500] if additions
                             else list(dict.fromkeys([*index.items, *current]))[:500])
-        _save(repo, watch, now, url, digest, 0, "active", 3600 if changed else 14400)
+        _save(repo, watch, now, url, digest, 0, "search" if via_search else "active",
+              28800 if via_search else 3600 if changed else 14400)
         measure(repo, "goal-"+key, now, changed)
     except Exception:
         failures += 1
         _save(repo, watch, now, "" if failures >= 3 else url, "" if failures >= 3 else digest,
-              failures, "retry", min(86400, 1800*2**min(failures, 6)))
+              failures, "search_retry" if via_search and failures < 3 else "retry",
+              min(86400, 1800*2**min(failures, 6)))
         measure(repo, "goal-"+key, now, 0, True)
 
 

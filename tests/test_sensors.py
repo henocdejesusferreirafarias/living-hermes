@@ -109,7 +109,7 @@ def test_public_watch(tmp_db, repo):
     searches = []
     def search(name, args):
         searches.append(args["query"])
-        return {"data":{"web":[{"url":"https://www.uema.br/editais/"}]}}
+        return {"data":{"web":[{"url":"https://www.uema.br/editais/", "title":"Edital"}]}}
     s.probe_runner.tool_invoker_fn = search
     html = '<a href="/old">Edital anterior</a>'
     def run(hour):
@@ -154,7 +154,7 @@ def test_only_send_verified_goal_link(tmp_db, repo, match):
     repo.save_signal(sig)
     goals.capture(repo, s.config, sig, text, NOW)
     root = "https://www.uema.br/"
-    s.probe_runner.tool_invoker_fn = lambda *_: {"results":[{"url":root}]}
+    s.probe_runner.tool_invoker_fn = lambda *_: {"results":[{"url":root, "title":"Edital"}]}
     html = '<a href="/old">Edital anterior</a>'
     goals.tick(s, NOW, {"web_search": True}, lambda _: html)
     html += '<a href="/new">Edital novo</a>'
@@ -170,3 +170,23 @@ def test_only_send_verified_goal_link(tmp_db, repo, match):
     assert bool(sent) == match
     if match:
         assert root+"new" in sent[0]["txt"]
+
+
+def test_search_fallback(tmp_db, repo):
+    s, _ = harness(tmp_db, repo, [], history=False)
+    s.config.goal_domains = {"uema": "uema.br"}
+    text = "Estou esperando o edital da UEMA"
+    sig = Signal(signal_id="c", channel_id=CID, kind="conversation", source="test")
+    goals.capture(repo, s.config, sig, text, NOW)
+    results = [{"url":"https://www.uema.br/edital-1", "title":"Edital anterior"},
+               {"url":"https://uema.br.other.com/edital", "title":"Edital falso"}]
+    s.probe_runner.tool_invoker_fn = lambda *_: {"results":results}
+    def offline(_):
+        raise TimeoutError()
+    goals.tick(s, NOW, {"web_search":True}, offline)
+    assert not repo.list_loops()
+    assert "search" in report(repo, s.config, CID, NOW)
+    results.insert(0, {"url":"https://www.uema.br/edital-2", "title":"Edital novo"})
+    goals.tick(s, NOW+timedelta(hours=8), {"web_search":True}, offline)
+    loop, = repo.list_loops()
+    assert "edital-2" in loop.summary and "other.com" not in loop.summary
