@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+from contextlib import nullcontext
 from datetime import datetime
 import json
 import logging
@@ -448,11 +449,23 @@ def register(ctx: Any) -> None:
             return False
         return "gateway" in argv_lower
 
+    def _owner_scope():
+        manager = getattr(ctx, "_manager", None)
+        home = getattr(manager, "owner_home", None)
+        if home is None:
+            return nullcontext()
+        try:
+            from agent.runtime_scope import bind_profile_scope
+        except ImportError:
+            return nullcontext()  # Older Hermes hosts only propagate context variables.
+        return bind_profile_scope(home)
+
     def _ensure_background_started(initial_delay_seconds: float = 0.0) -> None:
         if _is_gateway_process():
             scheduler.start_background(
                 lambda: _discover_hermes_tools(ctx),
                 initial_delay_seconds=initial_delay_seconds,
+                profile_scope=_owner_scope,
             )
 
     def on_session_start(**kwargs: Any) -> None:

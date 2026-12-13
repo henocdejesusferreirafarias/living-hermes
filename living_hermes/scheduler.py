@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
@@ -227,6 +228,7 @@ class LivingScheduler:
         self,
         tools_provider_fn: Callable[[], list[ToolDescriptor]],
         initial_delay_seconds: float = 0.0,
+        profile_scope: Callable[[], Any] = nullcontext,
     ) -> bool:
         """Start an idempotent background daemon loop ticking every tick_interval_seconds."""
         with self._bg_lock:
@@ -234,6 +236,11 @@ class LivingScheduler:
             if self._bg_thread is not None and self._bg_thread.is_alive():
                 return False
             self._stop_event.clear()
+
+            def _cycle() -> None:
+                # Registration may run before the first authenticated gateway turn.
+                with profile_scope():
+                    self.run_tick(tools_provider_fn(), owner=self.owner_id)
 
             def _worker() -> None:
                 if initial_delay_seconds > 0:
@@ -243,9 +250,9 @@ class LivingScheduler:
                     try:
                         exec_ctx = self._exec_ctx
                         if exec_ctx is not None:
-                            exec_ctx.copy().run(self.run_tick, tools_provider_fn(), owner=self.owner_id)
+                            exec_ctx.copy().run(_cycle)
                         else:
-                            self.run_tick(tools_provider_fn(), owner=self.owner_id)
+                            _cycle()
                     except Exception:
                         logger.exception("Background tick failed")
                     self._stop_event.wait(timeout=self.config.tick_interval_seconds)

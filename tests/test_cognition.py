@@ -157,3 +157,35 @@ def test_discovery_reaches_outbox_only_with_news(tmp_db, repo, has_news):
     assert bool(sent) is has_news
     assert not intentions(repo)
     assert not steps
+
+
+def test_background_binds_profile_before_discovery_and_tick(tmp_db, repo):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+    from threading import Event
+
+    s, _ = harness(tmp_db, repo, [])
+    scope = ContextVar("profile_test", default=None)
+    observed = []
+    done = Event()
+
+    @contextmanager
+    def profile():
+        token = scope.set("owner")
+        try:
+            yield
+        finally:
+            scope.reset(token)
+            done.set()
+
+    def discover():
+        observed.append(scope.get())
+        return []
+
+    s.run_tick = lambda *args, **kwargs: observed.append(scope.get())
+    try:
+        s.start_background(discover, profile_scope=profile)
+        assert done.wait(3)
+    finally:
+        s.stop_background()
+    assert observed == ["owner", "owner"] and scope.get() is None
