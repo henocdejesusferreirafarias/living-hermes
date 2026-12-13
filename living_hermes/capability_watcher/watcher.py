@@ -79,7 +79,7 @@ class CapabilityWatcher:
             return False
         return bool(desc_tokens & READ_VERBS)
 
-    def scan(self, tools: list[ToolDescriptor], force: bool = False) -> CapabilityDiff:
+    def scan(self, tools: list[ToolDescriptor], force: bool = False, before_save=None) -> CapabilityDiff:
         fingerprint, current_map = self.compute_fingerprint(tools)
         previous = self.repo.get_latest_capability_snapshot()
         tool_by_name = {t.name: t for t in tools}
@@ -120,6 +120,11 @@ class CapabilityWatcher:
             if name not in existing_probe_tools and self.is_read_candidate(tool_by_name[name])
         ]
 
+        if before_save:
+            old = previous["tools"] if previous else {}
+            changed = {name for name in curr_names if name in old and old[name] != current_map[name]}
+            changed.update(p.tool_name for p in existing_probes if p.probe_id in resumed_probes)
+            before_save(added_candidates, changed, removed_names)
         self.repo.save_capability_snapshot(fingerprint, current_map)
         return CapabilityDiff(
             changed=True,

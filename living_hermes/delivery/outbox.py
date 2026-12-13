@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 
+from living_hermes.probes.goals import permitted
 from living_hermes.continuity import Goals
 from living_hermes.behavior import Behavior
 from living_hermes.models import InvestigationResult, PendingApproval
@@ -107,7 +108,8 @@ class Outbox:
             ):
                 return finish("cancelled", "mind_disabled")
             if loop and loop.loop_id.startswith("loop-mind-"):
-                if Goals(self.repo, self.config).closed(loop.topic, now):
+                if (not permitted(self.repo, self.config, loop, now)
+                        or Goals(self.repo, self.config).closed(loop.topic, now)):
                     return finish("cancelled", "goal_closed")
                 delay = Behavior(self.repo, self.config).delivery_delay(now)
                 if delay:

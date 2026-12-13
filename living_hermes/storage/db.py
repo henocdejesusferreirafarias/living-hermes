@@ -49,6 +49,24 @@ CREATE TABLE IF NOT EXISTS signals (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sensor_versions (
+    probe TEXT, item TEXT, digest TEXT, revision INTEGER, PRIMARY KEY(probe,item)
+);
+CREATE TABLE IF NOT EXISTS sensor_jobs (
+    tool TEXT PRIMARY KEY, existing TEXT, attempts INTEGER DEFAULT 0, ready REAL, error TEXT
+);
+CREATE TABLE IF NOT EXISTS sensor_health (
+    probe TEXT PRIMARY KEY, success REAL, changed REAL, idle INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sensor_daily (
+    day TEXT, probe TEXT, polls INTEGER DEFAULT 0, changes INTEGER DEFAULT 0,
+    errors INTEGER DEFAULT 0, PRIMARY KEY(day,probe)
+);
+CREATE TABLE IF NOT EXISTS goal_monitors (
+    channel TEXT, goal TEXT, url TEXT DEFAULT '', digest TEXT DEFAULT '', ready REAL,
+    checked REAL, failures INTEGER DEFAULT 0, state TEXT, PRIMARY KEY(channel,goal)
+);
+
 CREATE TABLE IF NOT EXISTS living_goals (
     channel TEXT NOT NULL,
     id TEXT NOT NULL,

@@ -122,10 +122,22 @@ class StorageRepository:
             row = conn.execute("SELECT * FROM probes WHERE probe_id = ?", (probe_id,)).fetchone()
         return self._row_to_probe(row) if row else None
 
-    def enqueue_signal(self, signal: Signal, seen=None) -> bool:
+    def enqueue_signal(self, signal: Signal, seen=None, version=None) -> bool:
         """Record source deduplication, signal and pending work in one transaction."""
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if version and seen:
+                previous = conn.execute("SELECT digest,revision FROM sensor_versions WHERE probe=? AND item=?",
+                                        seen).fetchone()
+                if previous and previous[0] == version:
+                    return False
+                rev = previous[1]+1 if previous else 1
+                conn.execute("INSERT OR REPLACE INTO sensor_versions VALUES(?,?,?,?)", (*seen, version, rev))
+                if previous:
+                    signal.signal_id += f"-v{rev}"
+                    signal.metadata["change"] = "updated"
+                    seen = None
+                # On migration the first sight of an already-seen ID only seeds the baseline.
             if seen and not conn.execute(
                 "INSERT OR IGNORE INTO seen_items(probe_id,item_hash,first_seen_at) VALUES(?,?,?)",
                 (*seen, signal.created_at.isoformat()),

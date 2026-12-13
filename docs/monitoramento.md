@@ -21,7 +21,7 @@ Exemplo ilustrativo para uma ferramenta que devolve uma lista em `messages`. Os 
 }
 ```
 
-Com essa receita, o próximo ciclo elegível consulta a caixa após cinco minutos. A primeira leitura pode trazer mensagens antigas. Se o mesmo ID reaparecer, o monitor o descarta mesmo que o assunto tenha mudado. O campo `after` só funciona se a ferramenta interpretar corretamente o valor do cursor.
+Com essa receita, o próximo ciclo elegível consulta a caixa após cinco minutos. A primeira leitura pode trazer mensagens antigas. Se o mesmo ID reaparecer com o assunto alterado, o monitor registra uma nova versão. O campo `after` só funciona se a ferramenta interpretar corretamente o valor do cursor.
 
 ## Onde o modelo participa
 
@@ -36,26 +36,46 @@ Com essa receita, o próximo ciclo elegível consulta a caixa após cinco minuto
 
 **Privacidade.** A seleção de ferramentas de leitura usa heurísticas. Prefira credenciais com permissões restritas na origem. Se a validação falhar, o compilador pode incluir até 1.200 caracteres da resposta real na nova solicitação ao modelo. Isso também vale em `shadow`.
 
+## Mudanças, recuperação e ritmo
+
+- A primeira leitura de um ID já conhecido antes da atualização cria uma referência silenciosa. Depois disso, o plugin compara título, corpo normalizado, autor, URL, data e campos comuns de calendário e tarefas. Uma reversão também conta como mudança. Exclusões exigem um indicador explícito na resposta. Um item ausente pode ter saído da página consultada.
+- O gateway reutiliza o catálogo pelo intervalo configurado, 15 minutos por padrão. Uma mudança nos parâmetros coloca a receita na fila de revalidação. O agendador processa até 12 candidatas por ciclo, mantendo as demais no SQLite. Uma falha adia a tentativa seguinte, de cinco minutos até um dia. A receita anterior aguarda a revalidação. O comando `hermes living setup` força uma varredura e antecipa as tentativas pendentes.
+- Uma lista vazia valida apenas a estrutura externa. O monitor só pode comparar itens devolvidos pelo conector. Uma fonte que entrega apenas criações, omite cancelamentos ou pagina os resultados pode esconder mudanças. Cada rodada lê uma resposta por receita.
+- Entre 22h e 7h no fuso configurado, o intervalo normal quadruplica. Depois de 24 consultas sem mudanças, dobra. O máximo é um dia. Uma pendência vinculada à fonte com vencimento nas próximas seis horas reduz o intervalo-base pela metade, com piso de um minuto.
+
 ## Diagnóstico
 
-Comece por `/living probes`. O estado descreve a receita, sem comprovar que cada evento chegou ao destino.
+Use `/living sensors` na conversa privada fixada ou `hermes living sensors` no terminal. O painel mostra a última consulta bem-sucedida, a próxima tentativa, as mudanças, a fila de compilação e os erros. Uma fonte sem sucesso registrado aparece com um traço. Consulte `/living probes` para ver as ferramentas.
 
-| Estado | O que verificar |
+| Estado | Interpretação |
 | --- | --- |
-| `active` | O monitor está habilitado. Confira o intervalo, a resposta da fonte e as filas em `/living queues`. |
-| `paused_missing_tool` | A ferramenta desapareceu do catálogo. O monitor pode voltar quando ela reaparecer. |
-| `paused_auth_error` | Verifique a autorização na integração de origem. A volta da ferramenta ao catálogo não reativa automaticamente esse estado. |
-| `healing` | A receita entrou em reparo. Se persistir, confira se houve interrupção durante a recompilação. |
-| `disabled_error` | O monitor esgotou as tentativas de reparo. Revise o formato da resposta e os parâmetros da ferramenta. |
+| `active` | Receita habilitada. Ainda pode haver falhas temporárias. |
+| `atrasado` | Passaram mais de dois ciclos desde a consulta prevista. Confira o gateway e o agendador. |
+| `limite da fonte` | A integração indicou excesso de consultas. O plugin espera de dez minutos a duas horas, sem recompilar. |
+| `paused_auth_error` | Verifique as permissões de origem. O plugin testa a recuperação a cada hora sem repetir o alerta a cada tentativa. |
+| `paused_missing_tool` | Ferramenta ausente. Ao retornar, a receita passa por revalidação. |
+| `revalidando` | A receita aguarda uma compilação válida. |
+| `healing` ou `disabled_error` | Reparo em andamento ou tentativas esgotadas. Confira a resposta da fonte e os argumentos. |
 
-Se a ferramenta estiver disponível e ainda não existir receita, `hermes living setup` força nova seleção de candidatas. O comando executa um ciclo no modo atual. Receitas já cadastradas ficam fora da seleção inicial, inclusive as pausadas.
+Os totais dos sensores contam rodadas e sinais gerados em UTC. Uma rodada pode incluir mais de uma requisição. Investigações, envios e uso do modelo abrangem todo o plugin. O total de tokens considera apenas o que o Hermes informou no dia local. A utilidade usa avaliações explícitas dos últimos 30 dias.
 
-## Limites atuais
+## Objetivos e fontes públicas
 
-- **Itens editáveis.** A chave de deduplicação combina monitor e ID. Isso funciona bem para mensagens novas. Alterações de horário, cancelamentos e reaberturas precisam de uma versão ou comparação dos campos relevantes para gerar outro sinal com o mesmo ID.
-- **Cobertura.** O catálogo é salvo antes da compilação. O agendador tenta até 12 candidatas por ciclo. Ferramentas que ficaram fora desse lote ou falharam na primeira compilação podem depender de uma nova varredura forçada.
-- **Mudanças de contrato.** Alterar os parâmetros de uma ferramenta muda a assinatura do catálogo. Uma receita existente com o mesmo nome continua em uso sem revalidação imediata. Uma lista vazia passa na validação inicial sem testar o mapeamento dos campos.
-- **Frequência.** O agendador chama a varredura em cada ciclo. O campo `capability_scan_interval_seconds` é aceito pela configuração, mas ainda não limita essa chamada. Os intervalos individuais das receitas são respeitados.
-- **Cursores.** A estratégia por data compara texto. Formatos ou fusos diferentes podem quebrar a ordenação. Cada execução lê uma resposta por monitor, sem percorrer automaticamente todas as páginas.
+O catálogo de domínios começa vazio. Use o terminal para controlar quais sites e subdomínios o plugin pode consultar automaticamente.
 
-Veja os [testes de receitas](../tests/test_probes.py) e os [testes de descoberta](../tests/test_capability_watcher.py).
+```bash
+hermes living sensors add uema uema.br
+hermes living sensors sources
+hermes living sensors remove uema
+```
+
+O alias deve aparecer no objetivo junto com um termo público reconhecido, como edital, intercâmbio, bolsa, concurso, lançamento ou atualização. O [código de descoberta](../living_hermes/probes/goals.py) contém o vocabulário. Em modo live, declarações diretas como “Estou aguardando o edital da UEMA” podem criar um objetivo imediatamente. Os demais seguem a consolidação noturna. Use `/living objetivos encerrar ID` para encerrar um acompanhamento.
+
+1. Com perfil privado fixado, reflexões e planejamento ativos, o plugin seleciona até cinco objetivos elegíveis e processa um por ciclo. A descoberta usa `web_search` com domínio e termos públicos predefinidos. O provedor de busca pode cobrar pela consulta.
+2. O plugin testa até duas páginas por tentativa. Lê HTML público por HTTPS com certificado válido, sem cookies, redirecionamentos, parâmetros de consulta ou execução de JavaScript. O limite é 1 MB. Só considera links do domínio autorizado e subdomínios.
+3. A primeira leitura guarda até 500 assinaturas de links e títulos. A leitura normal ocorre a cada quatro horas, sem inferência do plugin. Uma mudança antecipa a próxima para uma hora. Falhas geram espera progressiva e três falhas provocam nova descoberta.
+4. Um link novo ou renomeado gera uma intenção de investigação. A revisão pode cancelar ou adiar. A busca precisa retornar o endereço exato para o resultado avançar. A correspondência da URL não garante que o modelo interpretou o conteúdo corretamente. Horários, orçamento e intervalos de envio continuam valendo.
+
+O monitor acompanha índices de links. Ele pode perder edições internas de documentos com título e endereço estáveis, páginas dinâmicas ou publicações ainda não indexadas pelo buscador. Desativar as reflexões com `/living mind off` interrompe essa camada. As receitas das integrações continuam funcionando.
+
+[Testes de sensores](../tests/test_sensors.py) · [Testes de receitas](../tests/test_probes.py)

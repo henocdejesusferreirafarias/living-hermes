@@ -99,7 +99,20 @@ O plugin usa o modelo para selecionar ferramentas e montar uma **receita de cons
 
 O Python executa as consultas seguintes, extrai campos e descarta IDs já vistos. Essa parte dispensa inferência do plugin. A integração consultada ainda pode cobrar pelo acesso. A seleção, a compilação, o reparo e a análise dos eventos têm custos próprios.
 
-Hoje, uma edição que mantém o ID original pode passar despercebida. Veja [como as receitas funcionam e onde estão os limites](docs/monitoramento.md).
+Se a fonte devolver o item outra vez, o monitor compara os campos acompanhados e identifica alterações mesmo com o mesmo ID. Veja [como as receitas funcionam e onde estão os limites](docs/monitoramento.md).
+
+### Criar um monitor a partir de um objetivo
+
+Autorize uma fonte pública pelo terminal. Exemplo para publicações da UEMA.
+
+```bash
+hermes living sensors add uema uema.br
+hermes living sensors sources
+```
+
+Com o canal privado fixado e o plugin em `live`, uma frase como “Estou esperando abrir o edital de intercâmbio da UEMA” pode iniciar o acompanhamento. O Hermes procura uma página do domínio autorizado e registra os links atuais como referência. Quando aparece uma publicação, revisa o objetivo e tenta confirmar a fonte antes de falar. Também pode criar monitores a partir dos objetivos consolidados à noite.
+
+Veja [fontes, requisitos e intervalos](docs/monitoramento.md#objetivos-e-fontes-públicas). Para remover a autorização, use `hermes living sensors remove uema`.
 
 ### Decidir quando investigar
 
@@ -133,6 +146,7 @@ O Hermes pode ficar em silêncio mesmo com orçamento disponível. As retomadas 
 | Quero… | Comando |
 | --- | --- |
 | Ver o estado do plugin e seus monitores | `/living status` · `/living probes` |
+| Ver saúde, próximas consultas e métricas | `/living sensors` |
 | Entender por que algo ainda não chegou | `/living queues` · `/living loops` |
 | Encerrar uma pendência ou silenciar o tema | `/living resolve ID` · `/living mute ID` |
 | Consultar reflexões e uso registrado do modelo | `/living mind` |

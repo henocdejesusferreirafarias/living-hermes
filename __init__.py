@@ -50,6 +50,7 @@ from living_hermes.probes.cli_sources import (
     execute_composio_tool,
 )
 from living_hermes.probes.compiler import ProbeCompiler
+from living_hermes.probes.sensors import configure_sources
 from living_hermes.probes.runner import ProbeRunner
 from living_hermes.scheduler import LivingScheduler
 from living_hermes.signals.bus import SignalBus
@@ -72,6 +73,7 @@ def _load_config(ctx: Any) -> LivingHermesConfig:
                 "routing_strategy",
                 "pinned_channel",
                 "jev_max_state_chars",
+                "goal_domains",
                 "whitelisted_probe_tools",
                 "jev",
                 "budgets",
@@ -297,7 +299,7 @@ def register(ctx: Any) -> None:
 
     watcher = CapabilityWatcher(repo, config)
     compiler = ProbeCompiler(repo, _llm_complete, _invoke_tool)
-    probe_runner = ProbeRunner(repo, _invoke_tool, compiler)
+    probe_runner = ProbeRunner(repo, _invoke_tool, compiler, config)
     bus = SignalBus(repo)
     loops = OpenLoopManager(repo)
     memory = MemoryBridge(repo, sources.query, bounded_reader_fn=sources.query)
@@ -669,6 +671,10 @@ def register(ctx: Any) -> None:
     def _handle_cli(args: Any) -> int:
         action = getattr(args, "action", "status")
         rest = getattr(args, "rest", []) or []
+        if action == "sensors" and rest:
+            config.apply_runtime_settings(repo.list_runtime_settings())
+            print(configure_sources(repo, config, "cli", rest))
+            return 0
         if action == "setup":
             result = scheduler.run_tick(_discover_hermes_tools(ctx), force_rescan=True)
             print(json.dumps(result, indent=2, ensure_ascii=False))

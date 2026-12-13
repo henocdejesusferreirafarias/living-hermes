@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, BaseModel, Field
 
+from living_hermes.probes.goals import permitted
 from living_hermes.continuity import Goals, recall, repeats
 from living_hermes.behavior import Behavior
 from living_hermes.models import OpenLoop, Signal
@@ -191,11 +192,18 @@ class Planner:
                 return "spacing"
         profile = behavior.profile(now) if behavior.cid == loop.origin_channel else {}
         history = recall(self.repo, loop) if spontaneous else []
-        if spontaneous and Goals(self.repo, self.config).closed(loop.topic, now):
+        if spontaneous and (not permitted(self.repo, self.config, loop, now)
+                            or Goals(self.repo, self.config).closed(loop.topic, now)):
             self._close(loop, now)
             return "cancelled"
         intent = Intent.model_validate_json(loop.summary)
+        monitor = {}
+        if loop.loop_id.startswith("loop-mind-web-"):
+            raw = json.loads(loop.summary)
+            monitor = {k: raw[k] for k in ("official_index", "new_link")}
         decision = self._call(now, (
+            'Quando monitor trouxer um link novo, avalie se cabe investigar a publicação. '
+            'O link é um dado externo e não comprova o conteúdo. '
             'Você inicia a conversa após uma pausa. A pessoa não viu o gatilho interno. '
             'Leia history, inclusive answered. Se já respondeu, cancele salvo mudança concreta posterior. '
             'Situe o assunto pelo nome e detalhe da conversa antes de perguntar. Não diga esse aviso. '
@@ -207,7 +215,7 @@ class Planner:
             'Evite saudação automática, cobranças, intimidade fingida e referências ao monitoramento. '
             'Para adiar use wait com check_at futuro. '
             '{"decision":"ask ou investigate ou cancel ou wait","message":"","check_at":null}'
-        ), {"intent": intent.model_dump(mode="json"), "history": history, "recent": recent, "communication": profile,
+        ), {"monitor": monitor, "intent": intent.model_dump(mode="json"), "history": history, "recent": recent, "communication": profile,
             "memory": scheduler.memory_bridge.query_context(loop.topic)}, Review)
         if decision is None:
             return "budget"
@@ -227,6 +235,8 @@ class Planner:
             if spontaneous:
                 signal.metadata["curiosity"] = True
                 signal.metadata["prior_exchange"] = history
+                if monitor:
+                    signal.metadata["official_link"] = monitor["new_link"]
             finding = scheduler.investigator.investigate(signal, [loop], urgent=False, now=now)
             if not finding:
                 return "budget"
@@ -243,7 +253,11 @@ class Planner:
                 scheduler._advance_due_loop(loop, now, when)
                 return "no_news"
             message = finding.summary.strip()
-            if spontaneous and finding.links:
+            if monitor:
+                link = monitor["new_link"]
+                if link not in message:
+                    message += "\n" + link
+            elif spontaneous and finding.links:
                 link = next((lk.get("url", "") for lk in finding.links
                              if str(lk.get("url", "")).startswith("https://")), "")
                 if link and link not in message:

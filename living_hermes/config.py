@@ -66,6 +66,7 @@ class LivingHermesConfig(BaseModel):
     paused: bool = False
     tick_interval_seconds: int = Field(default=60, ge=10)
     capability_scan_interval_seconds: int = Field(default=900, ge=60)
+    goal_domains: dict[str, str] = Field(default_factory=dict)
     whitelisted_probe_tools: list[str] = Field(default_factory=list)
     jev: JevConfig = Field(default_factory=JevConfig)
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
@@ -80,6 +81,9 @@ class LivingHermesConfig(BaseModel):
         paused = settings.get("paused")
         if isinstance(paused, bool):
             self.paused = paused
+        domains = settings.get("goal_domains")
+        if isinstance(domains, dict) and all(isinstance(k, str) and isinstance(v, str) for k,v in domains.items()):
+            self.goal_domains = dict(domains)
         categories = settings.get("autonomy_categories")
         if isinstance(categories, dict):
             for cat_name, cat_val in categories.items():

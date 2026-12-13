@@ -183,6 +183,19 @@ def _format_tool_catalog(tools: list[ToolDescriptor]) -> list[dict[str, Any]]:
     return catalog
 
 
+def _has_public_result(output, expected):
+    if isinstance(output, str):
+        try:
+            output = json.loads(output)
+        except ValueError:
+            return False
+    if not isinstance(output, dict) or output.get("error") or output.get("success") is False:
+        return False
+    data = output.get("data")
+    rows = output.get("results") or (data.get("web") if isinstance(data, dict) else None) or [output]
+    return any(isinstance(row, dict) and expected in (row.get("url"), row.get("link")) for row in rows)
+
+
 def _truncate_tool_output(result: Any, max_chars: int = 2400) -> str:
     if isinstance(result, (dict, list)):
         text = json.dumps(result, ensure_ascii=False, default=str)
@@ -276,6 +289,12 @@ class ReadOnlyAgentInvestigator:
         }
 
         if curiosity:
+            if sig.metadata.get("official_link"):
+                base_context["official_link"] = sig.metadata["official_link"]
+                base_context["verification"] = (
+                    "Localize official_link com web_search. Confirme que a publicação corresponde ao objetivo. "
+                    "Se a fonte não comprovar a novidade, has_new_info=false. Não invente outros links."
+                )
             base_context["prior_exchange"] = sig.metadata.get("prior_exchange", [])
             base_context["research_rule"] = (
                 "Iniciativa própria, sem pergunta nova. Compare com prior_exchange.answered. "
@@ -350,6 +369,8 @@ class ReadOnlyAgentInvestigator:
                         "tool": tool_name,
                         "args": args,
                         "reason": reason,
+                        "official_match": bool(sig.metadata.get("official_link") and tool_name == "web_search"
+                                               and _has_public_result(output, sig.metadata["official_link"])),
                         "output": _truncate_tool_output(output),
                     })
                 except Exception as exc:
@@ -368,6 +389,11 @@ class ReadOnlyAgentInvestigator:
                 steps_taken=step,
             )
             if result is not None:
+                official = sig.metadata.get("official_link")
+                if curiosity and official and not any(
+                    step.get("official_match") for step in tool_history
+                ):
+                    return fallback_result
                 if curiosity and parsed.get("has_new_info") is not True:
                     return fallback_result
                 if curiosity and not any(

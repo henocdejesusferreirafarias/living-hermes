@@ -54,7 +54,9 @@ O SQLite local guarda tema filtrado, horários, categoria e reação dos avisos 
 
 ## Continuidade de objetivos
 
-A consolidação noturna pode registrar até três mudanças por rodada, usando a mesma chamada do modelo. Um objetivo novo exige falas do canal privado fixado em duas datas distintas com termo comum ao tema. Uma fala mais recente pode atualizar o progresso ou indicar encerramento. O SQLite mantém até 20 registros por canal, incluindo encerrados, com o resumo anterior, o atual e uma referência à conversa. O prazo é de 90 dias desde a última evidência, com limpeza nos ciclos de reflexão. As hipóteses curtas continuam separadas. Não há gravação no Holographic.
+A consolidação noturna pode registrar até três mudanças por rodada, usando a mesma chamada do modelo. Na consolidação, um objetivo novo exige falas do canal privado fixado em duas datas distintas com termo comum ao tema. Uma fala mais recente pode atualizar o progresso ou indicar encerramento. O SQLite mantém até 20 registros por canal, incluindo encerrados, com o resumo anterior, o atual e uma referência à conversa. O prazo é de 90 dias desde a última evidência, com limpeza nos ciclos de reflexão. As hipóteses curtas continuam separadas. Não há gravação no Holographic.
+
+Uma declaração explícita de espera pode iniciar um objetivo imediatamente em uma [fonte autorizada](monitoramento.md#objetivos-e-fontes-públicas).
 
 Use `/living objetivos` para listar os ativos e `/living objetivos encerrar ID` para interromper retomadas espontâneas relacionadas. A correspondência por palavras pode falhar com sinônimos ou temas semelhantes. Lembretes independentes continuam ativos. Os objetivos orientam as reflexões existentes sem aumentar a frequência de envio.
 

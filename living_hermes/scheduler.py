@@ -4,6 +4,9 @@ import contextvars
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
+import time
+from living_hermes.probes.sensors import compile_due
+from living_hermes.probes import goals as goal_sensors
 import logging
 import os
 import re
@@ -12,7 +15,7 @@ from typing import Any, Callable
 import uuid
 from zoneinfo import ZoneInfo
 
-from living_hermes.behavior import Behavior
+from living_hermes.behavior import Behavior, private_channel
 from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.config import LivingHermesConfig
@@ -238,10 +241,17 @@ class LivingScheduler:
                 return False
             self._stop_event.clear()
 
+            cached_tools = None
+            scan_at = 0.0
+
             def _cycle() -> None:
+                nonlocal cached_tools, scan_at
                 # Registration may run before the first authenticated gateway turn.
                 with profile_scope():
-                    self.run_tick(tools_provider_fn(), owner=self.owner_id)
+                    if cached_tools is None or time.monotonic() >= scan_at:
+                        cached_tools = tools_provider_fn()
+                        scan_at = time.monotonic() + self.config.capability_scan_interval_seconds
+                    self.run_tick(cached_tools, owner=self.owner_id)
 
             def _worker() -> None:
                 if initial_delay_seconds > 0:
@@ -527,6 +537,8 @@ class LivingScheduler:
         if self.config.paused:
             return {"handled_as_feedback": False, "status": "paused"}
         self.repo.enqueue_signal(sig)
+        if self.mind and channel_id == private_channel(self.config):
+            goal_sensors.capture(self.repo, self.config, sig, user_text, current)
         result = self.inbox.process(self, sig, current)
         return {"handled_as_feedback": False, **result}
 
@@ -551,25 +563,7 @@ class LivingScheduler:
 
         try:
             released = self.outbox.flush(current)
-            diff = self.watcher.scan(tools, force=force_rescan)
-            candidates = diff.added_read_candidates
-            if self.selector is not None and candidates:
-                candidates = self.selector.select(
-                    candidates,
-                    whitelisted=set(self.config.whitelisted_probe_tools),
-                )
-            compiled: list[str] = []
-            compile_errors: dict[str, str] = {}
-            for candidate in candidates[: self.max_compiles_per_tick]:
-                try:
-                    rec = self.compiler.compile_for_tool(candidate)
-                    if rec is not None:
-                        compiled.append(rec.probe_id)
-                    else:
-                        compile_errors[candidate.name] = "dry_run_validation_failed"
-                except Exception as exc:
-                    compile_errors[candidate.name] = str(exc)[:200]
-                    continue
+            diff, compiled, compile_errors = compile_due(self, tools, current, force_rescan)
 
             swept_loops: list[str] = []
             if self.memory_sweeper is not None:
@@ -584,6 +578,11 @@ class LivingScheduler:
             # Built-in probes enqueue atomically. External runners may only return signals.
             for signal in self.probe_runner.run_due_probes(now=current, tools_by_name=tools_by_name):
                 self.repo.enqueue_signal(signal)
+            if self.mind and self.planner:
+                try:
+                    goal_sensors.tick(self, current, tools_by_name)
+                except Exception as exc:
+                    logger.warning("Goal sensor failed: %s", type(exc).__name__)
             due = self.loops.get_due_loops(now=current)
             for loop in due:
                 if loop.origin_source != "initiative":

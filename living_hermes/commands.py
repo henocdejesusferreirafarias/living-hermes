@@ -17,6 +17,7 @@ from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.models import ProbeFieldMap, ProbeRecipe, ProbeRecord, utc_now
 from living_hermes.probes.cli_sources import CLI_TOOL_PREFIX, execute_cli_probe, validate_cli_argv
+from living_hermes.probes.sensors import report
 from living_hermes.probes.schema import extract_by_path
 from living_hermes.storage.repositories import StorageRepository
 
@@ -108,6 +109,10 @@ class LivingCommands:
                 lines.append(f"- [{lp.loop_id}] ({kind}) {lp.topic} · {at}")
             return "Open Loops ativos:\n" + "\n".join(lines)
 
+        if sub == "sensors":
+            if parts[1:]:
+                return "Gerencie fontes pelo terminal com hermes living sensors sources."
+            return report(self.repo, self.config, channel_id)
         if sub == "probes":
             probes = self.repo.list_probes()
             if not probes:
@@ -174,7 +179,7 @@ class LivingCommands:
                 channel_id, "", f"{phrase} {parts[1]}"
             ) or "Assunto indisponível neste canal."
 
-        return "Uso: `/living <status|objetivos|perfil|feedback|mind|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
+        return "Uso: `/living <status|sensors|objetivos|perfil|feedback|mind|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
 
     def handle_tool_status(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         return json.dumps({"status": self.handle_slash("status")})
