@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, BaseModel, Field
 
+from living_hermes.continuity import Goals, recall, repeats
 from living_hermes.behavior import Behavior
 from living_hermes.models import OpenLoop, Signal
 
@@ -189,8 +190,15 @@ class Planner:
                 scheduler.loops.snooze_loop(loop.loop_id, now + timedelta(seconds=delay), now=now)
                 return "spacing"
         profile = behavior.profile(now) if behavior.cid == loop.origin_channel else {}
+        history = recall(self.repo, loop) if spontaneous else []
+        if spontaneous and Goals(self.repo, self.config).closed(loop.topic, now):
+            self._close(loop, now)
+            return "cancelled"
         intent = Intent.model_validate_json(loop.summary)
         decision = self._call(now, (
+            'Você inicia a conversa após uma pausa. A pessoa não viu o gatilho interno. '
+            'Leia history, inclusive answered. Se já respondeu, cancele salvo mudança concreta posterior. '
+            'Situe o assunto pelo nome e detalhe da conversa antes de perguntar. Não diga esse aviso. '
             'Reavalie a intenção. Cancele se perdeu sentido, se o usuário já contou o resultado ou se há dúvida. '
             'Para social, ask permite uma pergunta breve e natural mesmo sem novidade, sem inventar fatos, '
             'links, ações ou comandos. Para investigate use investigate para consultar fontes em leitura. '
@@ -199,7 +207,7 @@ class Planner:
             'Evite saudação automática, cobranças, intimidade fingida e referências ao monitoramento. '
             'Para adiar use wait com check_at futuro. '
             '{"decision":"ask ou investigate ou cancel ou wait","message":"","check_at":null}'
-        ), {"intent": json.loads(loop.summary), "recent": recent, "communication": profile,
+        ), {"intent": intent.model_dump(mode="json"), "history": history, "recent": recent, "communication": profile,
             "memory": scheduler.memory_bridge.query_context(loop.topic)}, Review)
         if decision is None:
             return "budget"
@@ -218,6 +226,7 @@ class Planner:
             signal = scheduler.signal_bus.from_due_loop(loop, now=now)
             if spontaneous:
                 signal.metadata["curiosity"] = True
+                signal.metadata["prior_exchange"] = history
             finding = scheduler.investigator.investigate(signal, [loop], urgent=False, now=now)
             if not finding:
                 return "budget"
@@ -246,6 +255,9 @@ class Planner:
                 return "invalid"
         else:
             return "invalid"
+        if spontaneous and repeats(message, history):
+            self._close(loop, now)
+            return "no_news"
         if not message or "/living" in message.lower() or "apr-" in message.lower():
             return "invalid"
         with self.repo.db.connect() as conn:

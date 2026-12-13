@@ -276,7 +276,13 @@ class ReadOnlyAgentInvestigator:
         }
 
         if curiosity:
+            base_context["prior_exchange"] = sig.metadata.get("prior_exchange", [])
             base_context["research_rule"] = (
+                "Iniciativa própria, sem pergunta nova. Compare com prior_exchange.answered. "
+                "Reencontrar a mesma fonte ou confirmar fatos conhecidos não é novidade. "
+                "Sem mudança concreta ou implicação nova e útil, has_new_info=false. "
+                "A mensagem precisa fazer sentido dias depois. Situe o assunto pelo nome e interesse "
+                "anterior, explique o que mudou e por que importa. Não mencione aviso ou gatilho. "
                 "Verifique a hipótese por ferramentas de leitura. Sem comprovação, has_new_info=false. "
                 "Não envie informações privadas a buscas externas. Cite a fonte e explique a utilidade."
             )
@@ -362,6 +368,8 @@ class ReadOnlyAgentInvestigator:
                 steps_taken=step,
             )
             if result is not None:
+                if curiosity and parsed.get("has_new_info") is not True:
+                    return fallback_result
                 if curiosity and not any(
                     step.get("output") and step["output"].strip().lower() not in {"null", "none", "[]", "{}"}
                     and '"error":' not in step["output"].lower() for step in tool_history

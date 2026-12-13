@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from living_hermes.continuity import Goals, Progress, prior_answer
 from living_hermes.behavior import Behavior
 from living_hermes.memory_bridge.sources import _clean, REFLECTION_CHARS
 from living_hermes.models import OpenLoop, Signal
@@ -23,6 +24,7 @@ class Pattern(BaseModel):
 
 
 class Dream(BaseModel):
+    goals: list[Progress] = Field(default_factory=list, max_length=3)
     patterns: list[Pattern] = Field(max_length=3)
 
 
@@ -152,7 +154,8 @@ class Mind:
                     or not _safe(text) or per_day.get(day, 0) >= 3):
                 continue
             seen.add(text)
-            episodes.append({"day": day, "text": _clean(text)})
+            episodes.append({"day": day, "text": _clean(text), "sid": sig.signal_id,
+                             "at": sig.created_at.timestamp(), "answered": prior_answer(sig)[:350]})
             per_day[day] = per_day.get(day, 0) + 1
             if len(episodes) == 14:
                 break
@@ -171,6 +174,7 @@ class Mind:
         scope = hashlib.sha256(cid.encode()).hexdigest()
         ts = now.timestamp()
         with self.repo.db.connect() as db:
+            db.execute("DELETE FROM living_goals WHERE updated<=?", (ts - 90*86400,))
             db.execute("UPDATE reflection_runs SET notes=NULL WHERE notes IS NOT NULL AND created<?",
                        (ts - 7 * 86400,))
             runs = db.execute("SELECT * FROM reflection_runs WHERE day=?", (day,)).fetchall()
@@ -194,7 +198,19 @@ class Mind:
         if not dream and usage["notifications_sent"] >= self.config.budgets.max_notifications_per_day:
             return "cap"
         episodes = self._episodes(cid, now)
-        if not episodes or (dream and len({e["day"] for e in episodes}) < 2):
+        goals = Goals(self.repo, self.config)
+        tracks = goals.list(now, include_closed=True)
+        active = [g for g in tracks if g["status"] == "active"]
+        focus = None
+        if not dream and active:
+            # Rotate old evidence into the daytime sample even after the 21-day window.
+            g = active[(local.toordinal()*2 + int(local.hour >= 14)) % len(active)]
+            focus = g["topic"]+" "+g["progress"]
+            if not any(e["sid"] == g["signal_id"] for e in episodes):
+                episodes.append({"day": datetime.fromtimestamp(g["updated"], local.tzinfo).date().isoformat(),
+                                 "text": g["topic"]+" — "+g["progress"], "sid": g["signal_id"],
+                                 "at": g["updated"], "answered": g["previous"]})
+        if not episodes or (dream and not active and len({e["day"] for e in episodes}) < 2):
             return "no_history"
         digest = hashlib.sha256(json.dumps(episodes, sort_keys=True).encode()).hexdigest()
         if dream and previous and previous["fingerprint"] == digest:
@@ -204,7 +220,9 @@ class Mind:
         if not dream and sum(lp.status == "open" and lp.loop_id.startswith("loop-mind-")
                              for lp in loops) >= profile["limit"]:
             return "pending"
-        context = {"episodes": dict(enumerate(episodes)),
+        context = {"episodes": {i: {k: e[k] for k in ("day", "text", "answered") if not dream or k != "answered"}
+                                for i, e in enumerate(episodes)},
+                   "goals": [{k: g[k] for k in ("id", "topic", "progress", "previous", "status")} for g in tracks],
                    "topics": [(lp.topic, lp.status) for lp in loops[:20]],
                    "profile": scheduler.memory_bridge.get_user_card(now=now)}
         if not dream and previous and previous["notes"]:
@@ -213,6 +231,8 @@ class Mind:
             context["communication"] = profile
             # Rotate the memory query even when no event has arrived.
             seed = episodes[(local.toordinal() * 2 + int(local.hour >= 14)) % len(episodes)]
+            if focus and local.hour < 14:
+                seed = {"text": focus}
             context["memory"] = scheduler.memory_bridge.query_context(seed["text"][:160], limit=REFLECTION_CHARS)
         with self.repo.db.connect() as db:
             if not db.execute("INSERT OR IGNORE INTO reflection_runs(day,slot,scope,created,fingerprint) "
@@ -224,7 +244,9 @@ class Mind:
                                 "living-dream" if dream else "living-heartbeat")
             body = raw[raw.index("{"):raw.rindex("}")+1]
             if dream:
-                patterns = Dream.model_validate_json(body).patterns
+                consolidation = Dream.model_validate_json(body)
+                goals.update(consolidation.goals, episodes, now, _safe)
+                patterns = consolidation.patterns
                 valid = [p.hypothesis for p in patterns if _safe(p.hypothesis)
                          and all(0 <= i < len(episodes) for i in p.sources)
                          and len({episodes[i]["day"] for i in p.sources}) >= 2]
@@ -258,6 +280,8 @@ class Mind:
             return "invalid", None
         if not now < item.check_at < item.expires_at <= now + timedelta(days=3):
             return "invalid", None
+        if Goals(self.repo, self.config).closed(item.topic, now):
+            return "closed", None
         profile = Behavior(self.repo, self.config).profile(now)
         if any(_similar(item.topic, topic) for topic in profile["less"]):
             return "discouraged", None
@@ -267,7 +291,9 @@ class Mind:
         if self.config.paused or not enabled(self.repo, self.config):
             return "disabled", None
         loop = OpenLoop(loop_id="loop-mind-" + uuid.uuid4().hex[:12], topic=item.topic,
-                        summary=item.model_dump_json(), origin_source="initiative", origin_channel=cid,
+                        summary=json.dumps(dict(item.model_dump(mode="json"),
+                                                evidence=[episodes[i]["sid"] for i in thought.sources[:3]]),
+                                           ensure_ascii=False), origin_source="initiative", origin_channel=cid,
                         next_check_at=item.check_at.astimezone(timezone.utc),
                         expires_at=item.expires_at.astimezone(timezone.utc), updated_at=now)
         self.repo.upsert_loop(loop)
@@ -284,8 +310,16 @@ class Mind:
         task = (
             'Consolide até 3 padrões de interesses ou prioridades apoiados por falas de dias diferentes. '
             'Limite cada hipótese a 180 caracteres. Trate como hipóteses, descarte as contraditas, não copie falas. Não crie tarefas. '
-            'Formato {"patterns":[{"hypothesis":"...","sources":[0,3]}]}. Sem base use {"patterns":[]}.'
+            'Registre até 3 objetivos ou interesses duradouros em goals. Novo exige duas datas e termo '
+            'específico comum às falas e ao topic. Use id vazio para criar. Para atualizar, use id existente '
+            'e cite a nova fala que mostra avanço ou decisão. Marque done só por conclusão ou abandono explícito. '
+            'Nunca reabra done. Não deduza progresso de silêncio. Resuma a decisão concreta em progress. '
+            'Formato {"patterns":[],"goals":[{"id":"","topic":"...","progress":"...","status":"active",'
+            '"sources":[0,3]}]}. Sem base use {"patterns":[],"goals":[]}.'
         ) if dream else (
+            'Compare goals ativos, decisões anteriores (previous), progresso e episódios datados. '
+            'Busque um próximo passo útil ou mudança externa que afete a decisão. Ignore done. '
+            'answered resume o que você já explicou. Não reproponha a mesma pesquisa. '
             'Procure uma conexão útil entre experiências, interesses e a passagem do tempo. '
             'Qual oportunidade concreta merece atenção hoje sem um pedido novo? Prefira uma investigação '
             'específica verificável em leitura (investigate) ou uma pergunta pessoal oportuna (social). '

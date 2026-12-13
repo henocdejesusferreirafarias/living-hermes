@@ -49,6 +49,18 @@ CREATE TABLE IF NOT EXISTS signals (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS living_goals (
+    channel TEXT NOT NULL,
+    id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    progress TEXT NOT NULL,
+    previous TEXT NOT NULL DEFAULT '',
+    updated REAL NOT NULL,
+    signal_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    PRIMARY KEY(channel,id)
+);
+
 CREATE TABLE IF NOT EXISTS communication_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     channel TEXT NOT NULL,
