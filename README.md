@@ -1,92 +1,162 @@
-# Living Hermes (`living-hermes`)
+<div align="center">
 
-Always-on proactivity and configurable autonomy plugin for **Hermes Agent v0.22+**.
+# Living Hermes
 
-## Architecture ("Compile-Once, Decide-Fast, Act-Deep")
-1. **Layer 0 — Zero-LLM Universal Ingestion:** Dynamically detects added/removed MCPs & tools in Hermes (`CapabilityWatcher`), compiles read-only declarative probes once (`ProbeCompiler`), polls deltas with 0 LLM tokens (`ProbeRunner`), and merges them with omnichannel conversation hooks into a unified `SignalBus` and `OpenLoopManager` backed by Hermes's native memory (including Holographic).
-2. **Layer 1 — System 1 Decision Layer (Jev):** Uses `ContextPacker` (strict `<= 1500` char budget) to send compact, high-signal context to **Jev (`typesafe-sdk`)** for fast calibrated `Choice`/`Score`/`Noul` triage and per-category autonomy policy gating (with resilient fallback).
-3. **Layer 2 — System 2 Investigator & Omnichannel Delivery:** Wakes Hermes's full tools only when Jev approves, synthesizes concise, high-signal findings with explicit uncertainty and self-follow-ups, executes authorized actions with immutable audit logging, and delivers/learns across all connected Hermes Gateway channels.
+**Um plugin para o Hermes Agent que acompanha o que você começou e sabe quando retomar a conversa.**
 
-## VPS Installation & Validation
+[Instalação](#instalação) · [Como funciona](#como-funciona) · [Comandos](#comandos) · [Operação](docs/operacao.md) · [Monitoramento](docs/monitoramento.md)
+
+Hermes Agent 0.22+ · Python 3.11+ · SQLite · Jev e Holographic opcionais
+
+</div>
+
+---
+
+Imagine que você comentou na segunda que estava esperando abrir uma inscrição. Na quarta, o Hermes encontra o edital e volta à conversa.
+
+> Lembra da bolsa de pesquisa que você queria acompanhar? Saiu o edital. As inscrições fecham na sexta e agora pedem uma carta do orientador. Quer que eu separe os requisitos?
+
+E se ele encontrar na quinta a mesma informação que já te passou? **O resultado esperado é silêncio.**
+
+Esse exemplo ilustra como o Living Hermes combina conversas, memória e consultas em segundo plano. O que ele consegue descobrir depende das ferramentas disponíveis no seu Hermes e das fontes que elas alcançam.
+
+## O que ele acompanha
+
+| Ponto de partida | O que o Living Hermes pode fazer |
+| --- | --- |
+| **Uma conversa** | Guardar uma pendência, escolher quando revisitá-la e conferir se você já resolveu. |
+| **Um evento novo** | Detectar um e-mail, cruzá-lo com uma tarefa em aberto e avaliar se merece sua atenção. |
+| **Um interesse recorrente** | Relacionar conversas de dias diferentes, acompanhar decisões e procurar uma mudança que ajude no próximo passo. |
+| **Uma reação sua** | Ajustar o nível de detalhe, reduzir a frequência e considerar os horários em que você costuma responder. |
+
+## Instalação
+
+Em um ambiente com o Hermes Agent instalado, clone o projeto e registre o plugin.
 
 ```bash
-# 1. Install into Hermes Agent (v0.22+)
-hermes plugins install /path/to/living-hermes
+git clone https://github.com/henocdejesusferreirafarias/living-hermes.git
+cd living-hermes
+hermes plugins install "$PWD"
 hermes plugins enable living-hermes
-
-# 2. Validate catalog compliance & health
-hermes plugins validate /path/to/living-hermes --install-deps
+hermes plugins validate "$PWD" --install-deps
 hermes plugins doctor
-
-# 3. Configure TYPESAFE_API_KEY in ~/.hermes/.env (optional; falls back gracefully if unset)
-
-# 4. One-step setup (starts safely in Shadow Mode)
-hermes living setup
-hermes living shadow
-
-# 5. Go live when ready
-hermes living mode live
 ```
 
-## Local Testing
+### Primeiro teste
+
+Comece em **`shadow`**. Nesse modo o plugin simula entregas. Ainda pode consultar serviços reais, ler dados e consumir inferências. Confira as permissões das integrações antes do primeiro ciclo.
 
 ```bash
-python -m pytest -v
+hermes living mode shadow
+hermes living setup
+hermes living status
+hermes living probes
+hermes living shadow
 ```
-## Memória em segundo plano
 
-O Living Hermes resolve o perfil pelo `get_hermes_home()` do Hermes. A consulta tenta `fact_store.search` com o assunto do sinal, combina os resultados com trechos de USER.md e MEMORY.md e distribui o espaço entre as fontes disponíveis, reaproveitando sobras. O limite de memória inicial por investigação é 6.000 caracteres. A reflexão diurna recebe até 2.400 caracteres de memória temática. O perfil geral tem até 900 caracteres e pode encolher para caber no estado da triagem (4.000 caracteres por padrão). Esses limites abrangem trechos de memória, além dos quais o modelo recebe outros dados como o sinal e as consultas realizadas. O investigador pode usar `session_search` quando a ferramenta está disponível.
+O `setup` força uma varredura das ferramentas e executa um ciclo. `probes` lista os monitores criados. `shadow` mostra os eventos simulados recentes e pode estar vazio no início.
 
-Para Holographic com escopo de perfil e banco padrão, o plugin pode ler `memory_store.db` em modo somente leitura. A busca local ordena fatos por palavras em comum quando a ferramenta não retorna resultados. Essa alternativa não executa a recuperação HRR. Não há leitura direta de bancos personalizados nem de fatos com escopo de usuário, chat ou tópico.
+### Ativar iniciativas privadas
 
-A varredura diária lê até 10.000 caracteres de cada arquivo e 11.800 dos fatos mais recentes (até 500 registros acima ou no limite de confiança). O conteúdo selecionado pode seguir para o modelo configurado no Hermes. Com o mesmo hash, a etapa de extração é pulada. Os registros de log `living_hermes.memory` indicam a fonte e a quantidade de resultados sem incluir o texto das consultas ou dos fatos.
+Por padrão, as entregas seguem o último canal ativo. Para usar reflexões espontâneas, objetivos e perfil adaptativo, fixe uma conversa privada. Exemplo de opções do plugin no Hermes, com uma chave de sessão fictícia.
 
-Para verificar a integração, procure `memory query` nos logs após uma investigação. `source=fact_store` indica que o provedor retornou fatos. `source=sqlite` indica uso da busca local. `source=none` ainda permite contexto dos arquivos nativos. O espelhamento de novas adições no Holographic não importa o histórico anterior.
+```yaml
+mode: shadow
+timezone: America/Sao_Paulo
+routing_strategy: pinned
+pinned_channel: "agent:main:telegram:dm:123456"
+```
 
-## Retomadas e aprovações
+Use a chave exata da sua sessão com `:dm:`. Mantenha o gateway em execução para os ciclos em segundo plano. Confira o destino na configuração, o modo com `/living status` e o estado das reflexões com `/living mind`.
 
-O Living Hermes agrupa até oito turnos do mesmo canal para planejar em segundo plano, a partir de 45 segundos após o primeiro turno. O modelo configurado pelo Hermes recebe os trechos recentes e as intenções ativas daquele canal. Pode propor até três retomadas por lote, ajustar horários, cancelar ou ficar em silêncio. A janela máxima é de 90 dias. A verificação acontece no próximo ciclo disponível e respeita o horário de silêncio. Para compromissos com hora exata use o cron do Hermes.
+Quando quiser receber mensagens e permitir ações conforme as políticas configuradas, execute `hermes living mode live`. Para interromper os ciclos, use `/living pause`.
 
-Antes de falar, o agente reavalia as conversas recentes e as memórias relevantes. Uma retomada social pode fazer uma pergunta sem notícia externa. Uma investigação usa as ferramentas de leitura e só comunica novidades. A entrega encerra a intenção. A fila e os horários sobrevivem ao reinício. O limite padrão de `budgets.max_planning_calls_per_day` é 24 chamadas por dia UTC, compartilhadas entre planejamento e reavaliação. Zero desativa ambos. As investigações e notificações mantêm seus próprios limites. No modo shadow as retomadas simuladas também são encerradas.
+## Como funciona
 
-- `/living loops` mostra IDs e horários locais. Use `/living resolve loop-ID` para encerrar ou `/living mute loop-ID` para silenciar o tema. Com mais de uma pendência, “já resolvi” pede identificação.
-- Aprovações expiram em 24 horas. Confirme no canal de entrega com `pode fazer apr-ID` ou `/living approve apr-ID`. Recuse com `cancelar apr-ID` ou `/living reject apr-ID`. Uma resposta sem ID não executa ações.
-- O identificador do canal protege contra respostas em outro chat. Não distingue pessoas no mesmo grupo. Use um canal privado para aprovações.
-- O registro da aprovação é consumido antes da execução para impedir repetição. Se houver falha, confira `/living audit` antes de solicitar nova tentativa.
+```mermaid
+flowchart TD
+    A[Ferramentas e integrações] --> B[Receitas de consulta]
+    B --> C[Coleta periódica e deduplicação]
+    C --> D[Triagem de sinais]
+    E[Conversas] --> D
+    E --> F[Planejamento de retomadas]
+    E --> G[Reflexão e objetivos]
+    G --> H[Revisão da intenção]
+    F --> H
+    D --> I[Investigação]
+    H --> I
+    H --> J[Pergunta contextual]
+    I --> K{Vale interromper?}
+    K -->|Sim| L[Fila de entrega]
+    J --> L
+    K -->|Ainda não| M[Adiar ou encerrar]
+    L --> N[Gateway do Hermes]
+```
 
-## Filas de entrada e saída
+### Consultar sem chamar o modelo a cada rodada
 
-O comando /living queues mostra contagens por estado e motivos de adiamento, sem conteúdo de mensagens. O SQLite do perfil guarda os eventos novos e os avisos pendentes. A instalação não reprocessa o histórico anterior.
+O plugin usa o modelo para selecionar ferramentas e montar uma **receita de consulta**. A receita descreve qual ferramenta chamar, quais argumentos passar e onde encontrar os itens na resposta. Depois de validada, ela fica salva no SQLite.
 
-- Entrada. A coleta registra o item e seu sinal na mesma transação. O ciclo lê até 32 eventos. Agrupa até quatro sinais pendentes do mesmo canal em uma janela de 15 minutos quando compartilham um código de tarefa (ABC-123) ou URL de issue ou PR do GitHub. Conversas continuam com triagem imediata e planejamento em lote. Aprovações não passam pelo agrupamento.
-- Saída. O prazo é de até 24 horas, limitado pela validade da pendência e da aprovação. Avisos comuns têm intervalo mínimo de cinco minutos por canal principal. Urgências podem usar a reserva configurada. Antes de entregar, o sistema verifica silêncio, limites, assunto silenciado, destino e validade. Uma atualização substitui um aviso comum ainda pendente da mesma pendência. Um pedido de aprovação só é habilitado quando o gateway aceita o envio.
-- Recuperação. Eventos interrompidos antes de efeitos externos podem voltar após dez minutos. Uma recusa explícita do gateway permite até três novas tentativas após 2, 4 e 8 minutos. Uma falha ambígua durante o envio ou a execução fica em estado uncertain para conferência manual. O estado sent indica aceite pelo gateway, sem garantia de leitura ou confirmação de cada destinatário em uma transmissão. O modo shadow não envia nem libera a fila live.
-- Custo. Consultar as filas não chama modelos. Uma descoberta adiada por restrições de horário ou limite pode passar por nova avaliação do Jev antes da entrega. O conteúdo de uma mensagem concluída, cancelada ou expirada é removido da fila de saída.
+O Python executa as consultas seguintes, extrai campos e descarta IDs já vistos. Essa parte dispensa inferência do plugin. A integração consultada ainda pode cobrar pelo acesso. A seleção, a compilação, o reparo e a análise dos eventos têm custos próprios.
 
-## Heartbeat, curiosidade e Dreaming
+Hoje, uma edição que mantém o ID original pode passar despercebida. Veja [como as receitas funcionam e onde estão os limites](docs/monitoramento.md).
 
-Use /living mind no canal privado fixado para consultar as reflexões do dia e as chamadas concluídas pelo modelo do Hermes. /living mind off interrompe essa camada e encerra as intenções espontâneas pendentes. /living mind on permite novas reflexões sem restaurar as canceladas. O restante do plugin continua funcionando. O modo shadow mantém a simulação da entrega, mas pode consumir inferências.
+### Decidir quando investigar
 
-O mesmo modelo principal configurado no Hermes faz as reflexões. Os tokens são os informados pela interface de modelos do Hermes desde esta atualização. A contagem não representa o percentual da cota. Chamadas diretas ao Jev e chamadas fora do plugin não fazem parte desse indicador.
+O Jev é opcional. Para usá-lo, configure `TYPESAFE_API_KEY` no ambiente do Hermes. Se o serviço estiver indisponível, regras locais assumem a triagem. O planejamento, as reflexões e a investigação usam o modelo disponibilizado pelo Hermes.
 
-- A reflexão exige roteamento pinned com sessão privada contendo :dm:. O plugin aguarda ao menos 30 minutos sem conversa naquele canal e prioriza o trabalho já pendente.
-- Há uma janela das 8h às 14h e outra das 14h às 21h no fuso configurado, com pelo menos quatro horas entre reflexões diurnas. Em cada janela o modelo pode ficar em silêncio. Até duas iniciativas espontâneas podem ser criadas por dia, com validade de até 72h.
-- Entre 1h e 7h, o Dreaming procura padrões em falas de dias diferentes. Considera até 14 trechos dos últimos 21 dias do canal, sem repetir uma consolidação bem-sucedida com a mesma amostra. Hipóteses ficam no SQLite do plugin por até sete dias de operação. Não são escritas no perfil ou no provedor de memória. A consolidação não envia mensagens.
-- O limite budgets.max_reflections_per_day é 3 por padrão, incluindo a consolidação e tentativas que falham. Zero desliga as reflexões. O agendamento não exige chamada a cada minuto. Revisões e investigações posteriores consomem os orçamentos existentes. As investigações espontâneas usam até cinco passos (até quatro consultas e uma conclusão) com web_search, session_search, fact_store e memory, quando disponíveis, e exigem retorno de leitura para comunicar novidades. Uma busca pública pode enviar termos ao provedor de busca.
-- A seleção de contexto usa os trechos de conversa, temas em acompanhamento e a ponte de memória. O filtro de dados sensíveis reduz exposição, sem garantia de remoção de todo dado pessoal. Para consultar ou encerrar uma intenção use /living loops e /living resolve ID.
+O investigador pode buscar evidências, consultar o histórico e comparar o resultado com respostas anteriores. Uma pergunta social pode fazer sentido sem uma notícia externa. Já uma pesquisa espontânea precisa obter evidência de leitura para prosseguir.
 
-### Comunicação adaptativa
+### Manter continuidade
 
-No canal privado fixado, use `/living perfil` para consultar o perfil. Escolha um ajuste por vez com `/living perfil informal`, por exemplo. O tom pode ser natural, informal ou formal. O detalhe pode ser curto, detalhado ou auto. O ritmo leve limita a uma iniciativa espontânea por dia. O normal admite até duas, com intervalo mínimo de quatro horas entre envios. Os tetos são `budgets.max_spontaneous_per_day` e `budgets.max_curiosity_steps`, respeitando o limite global da investigação.
+Durante o dia, o Hermes pode escolher um assunto para revisitar depois de pelo menos 30 minutos sem conversa no canal fixado. À noite, procura padrões em falas de dias diferentes e atualiza objetivos. A consolidação noturna não envia mensagens.
 
-Use `/living feedback` para ver avisos das últimas 24 horas e `/living feedback util|menos|curto|detalhes ID` para avaliar ou corrigir. O ID é opcional quando há só um aviso. A primeira resposta em até 30 minutos pode sinalizar interesse pelo assunto ou uma preferência explícita. Duas reações de vantagem entre as dez últimas ajustam o detalhe automático. Três iniciativas da última semana sem reação após 24 horas reduzem o ritmo se não houver reação mais recente. A preferência de horário orienta o modelo após três respostas no mesmo período com maioria absoluta.
+A memória nativa funciona com `USER.md` e `MEMORY.md`. Com Holographic, o plugin também pode consultar fatos. [Veja como conferir a fonte usada e os limites de contexto](docs/operacao.md#memória-em-segundo-plano).
 
-O SQLite local guarda tema filtrado, horários, categoria e reação dos avisos comuns aceitos pelo gateway. Aceitação não comprova leitura. O perfil considera 30 dias e limpa registros antigos na próxima gravação. Use `/living perfil off` para suspender coleta e inferência, `on` para retomar ou `reset` para apagar esse histórico e restaurar preferências. O aprendizado usa regras locais.
+## Ritmo padrão
 
-### Continuidade de objetivos
+| Controle | Valor inicial |
+| --- | --- |
+| Ciclo do agendador | 60 segundos. Cada monitor tem seu próprio intervalo. |
+| Reflexões diurnas | Uma entre 8h e 14h e outra entre 14h e 21h, com intervalo mínimo de 4h |
+| Consolidação noturna | Uma entre 1h e 7h |
+| Iniciativas espontâneas | Até 2 por dia, com pelo menos 4h entre envios |
+| Investigação espontânea | Até 5 passos, incluindo a conclusão |
+| Investigação comum | Até 6 passos |
+| Notificações | 8 por dia, com até 2 adicionais para urgências |
+| Horário de silêncio | 22h30 às 7h30 no fuso configurado |
 
-A consolidação noturna pode registrar até três mudanças por rodada, usando a mesma chamada do modelo. Um objetivo novo exige falas do canal privado fixado em duas datas distintas com termo comum ao tema. Uma fala mais recente pode atualizar o progresso ou indicar encerramento. O SQLite mantém até 20 registros por canal, incluindo encerrados, com o resumo anterior, o atual e uma referência à conversa. O prazo é de 90 dias desde a última evidência, com limpeza nos ciclos de reflexão. As hipóteses curtas continuam separadas. Não há gravação no Holographic.
+O Hermes pode ficar em silêncio mesmo com orçamento disponível. As retomadas combinadas e os eventos das integrações têm origem própria. Para compromissos com hora exata, use o cron do Hermes.
 
-Use `/living objetivos` para listar os ativos e `/living objetivos encerrar ID` para interromper retomadas espontâneas relacionadas. A correspondência por palavras pode falhar com sinônimos ou temas semelhantes. Lembretes independentes continuam ativos. Os objetivos orientam as reflexões existentes sem aumentar a frequência de envio.
+## Comandos
 
-Nas iniciativas espontâneas, o modelo compara a oportunidade com trechos de respostas anteriores. A revisão e a investigação recuperam as conversas citadas do mesmo canal. O plugin descarta repetições detectadas antes de encaminhar a mensagem. No gateway, a instrução explica que o usuário não viu o gatilho e pede uma abertura que situe o assunto. Esses filtros reduzem repetições, mas não garantem a redação final do modelo.
+| Quero… | Comando |
+| --- | --- |
+| Ver o estado do plugin e seus monitores | `/living status` · `/living probes` |
+| Entender por que algo ainda não chegou | `/living queues` · `/living loops` |
+| Encerrar uma pendência ou silenciar o tema | `/living resolve ID` · `/living mute ID` |
+| Consultar reflexões e uso registrado do modelo | `/living mind` |
+| Desligar ou retomar as reflexões | `/living mind off` · `/living mind on` |
+| Consultar ou encerrar objetivos | `/living objetivos` · `/living objetivos encerrar ID` |
+| Ajustar o tom ou a frequência | `/living perfil informal` · `/living perfil leve` |
+| Avaliar uma mensagem | `/living feedback` · `/living feedback menos ID` |
+| Aprovar ou recusar uma ação | `/living approve apr-ID` · `/living reject apr-ID` |
+| Consultar ações registradas | `/living audit` |
+| Pausar ou retomar o plugin | `/living pause` · `/living resume` |
+
+## Autonomia e privacidade
+
+- **Aprovações.** Por padrão, envios externos exigem confirmação e ações destrutivas são negadas. Aprove pelo ID no canal de entrega. Em grupos, o canal não identifica a pessoa que respondeu.
+- **Dados.** O SQLite do perfil mantém sinais, pendências, filas, preferências e objetivos. Trechos de conversas, memórias e respostas de ferramentas podem chegar aos modelos configurados. Pesquisas externas podem revelar termos ao provedor.
+- **Controle.** `/living perfil off` pausa o aprendizado de comunicação. `/living perfil reset` limpa esse histórico e restaura as preferências. Esses comandos não apagam a memória do Hermes.
+
+[Guia de operação](docs/operacao.md) · [Configuração e limites](living_hermes/config.py) · [Manifesto do plugin](plugin.yaml)
+
+## Desenvolvimento
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q
+```
+
+Comece pelo [registro no Hermes](__init__.py) e pelo [agendador](living_hermes/scheduler.py). Os testes de [monitoramento](tests/test_probes.py), [reflexão](tests/test_cognition.py) e [continuidade](tests/test_continuity.py) mostram os principais fluxos com dados simulados.
