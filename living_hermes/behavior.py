@@ -87,6 +87,41 @@ class Behavior:
             db.execute("UPDATE communication_history SET reaction=?,responded=? WHERE id=? AND channel=? "
                        "AND (? OR reaction IS NULL)", (value, now.timestamp(), row["id"], self.cid, explicit))
 
+    def candidates(self, channel, turns):
+        """Only the first user reply per eligible notification, scoped before inference."""
+        if not self.cid or channel != self.cid or self.config.mode != "live" or self.config.paused:
+            return []
+        if not self.settings()["learning"]:
+            return []
+        result = []
+        with self.repo.db.connect() as db:
+            for i, turn in enumerate(turns):
+                text = turn.body.partition("\nHermes:")[0].removeprefix("Usuário: ").strip()
+                if turn.channel_id != channel or not text or text.startswith(("/", "[Living Hermes")):
+                    continue
+                ts = turn.created_at.timestamp()
+                rows = db.execute(
+                    "SELECT id,topic FROM communication_history h WHERE channel=? AND reaction IS NULL "
+                    "AND sent BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM signals s WHERE "
+                    "s.channel_id=h.channel AND s.kind='conversation' AND s.signal_id<>? "
+                    "AND julianday(s.created_at)>julianday(h.sent,'unixepoch') "
+                    "AND julianday(s.created_at)<julianday(?,'unixepoch')) ORDER BY sent DESC LIMIT 4",
+                    (channel, ts-1800, ts, turn.signal_id, ts))
+                result.extend(dict(turn=i, id=r["id"], topic=r["topic"]) for r in rows)
+        return result
+
+    def interpret(self, channel, turns, candidates, reaction):
+        if not isinstance(reaction, dict) or not candidates:
+            return
+        value = reaction.get("value")
+        if value not in ("related", "useful", "less", "short", "details"):
+            return
+        allowed = [r for r in candidates if r["turn"] == reaction.get("turn") and r["id"] == reaction.get("id")]
+        if len(allowed) != 1 or allowed[0] not in self.candidates(channel, turns):
+            return
+        row = allowed[0]
+        self._rate(row, value, turns[row["turn"]].created_at, False)
+
     def observe(self, channel, text, now):
         if not self.cid or self.cid != channel or self.config.mode != "live" or self.config.paused:
             return

@@ -18,6 +18,25 @@ class Progress(BaseModel):
     progress: str = Field(min_length=5, max_length=180)
     sources: list[int] = Field(min_length=1, max_length=5)
     status: Literal["active", "done"] = "active"
+    anchors: list[str] | None = None
+
+
+def same_topic(a, b):
+    return " ".join(a.casefold().split()) == " ".join(b.casefold().split())
+
+
+def grounded(anchors, sources):
+    """Validate model-selected source excerpts locally. Never persist excerpts."""
+    if not anchors or len(anchors) != len(sources):
+        return False
+    for excerpt, entry in zip(anchors, sources):
+        text = " ".join(entry["text"].casefold().split())
+        phrase = " ".join(excerpt.casefold().split())
+        if not phrase or len(phrase) > 100 or phrase not in text:
+            return False
+        if len(phrase) < 5 and phrase != text:
+            return False
+    return True
 
 
 def terms(text):
@@ -47,7 +66,7 @@ def recall(repo, loop):
     return result
 
 
-def repeats(message, history):
+def repeats(message, history, verified_delta=False):
     if re.search(r"\b(?:esse|este|nesse|neste) (?:aviso|alerta|lembrete)|"
                  r"\b(?:confirma|repete) o que já (?:vimos|sabíamos)", message, re.I):
         return True
@@ -58,6 +77,10 @@ def repeats(message, history):
     for entry in history:
         answer = entry["answered"]
         if not answer:
+            continue
+        if text.strip().casefold() in answer.casefold():
+            return True
+        if verified_delta:
             continue
         old = terms(answer)
         nums = numbers(text)
@@ -70,7 +93,7 @@ def repeats(message, history):
         values = units(text)
         if len(values) >= 2 and values <= units(answer) and words & old and len(words-old) <= 3:
             return True
-        if text.strip().casefold() in answer.casefold() or (
+        if (
             len(words) >= 4 and len(words & old) >= len(words)*0.8
         ) or (len(nums) >= 3 and len(words & old) >= 3 and len(words-old) <= 6):
             return True
@@ -97,28 +120,42 @@ class Goals:
                     continue
                 sources = [episodes[i] for i in change.sources]
                 key = terms(change.topic)
-                if not key or not all(key & terms(e["text"]) for e in sources):
+                if change.anchors is not None:
+                    if not grounded(change.anchors, sources):
+                        continue
+                elif not key or not all(key & terms(e["text"]) for e in sources):
                     continue
                 rows = db.execute("SELECT * FROM living_goals WHERE channel=?", (self.cid,)).fetchall()
                 existing = next((r for r in rows if r["id"] == change.id), None)
                 latest = max(sources, key=lambda e: e["at"])
                 if existing:
                     if (existing["status"] != "active" or latest["at"] <= existing["updated"]
-                            or not key & terms(existing["topic"])):
+                            or (change.anchors is None and not key & terms(existing["topic"]))):
                         continue
                     db.execute("UPDATE living_goals SET previous=progress,progress=?,updated=?,status=?,"
                                "signal_id=? WHERE channel=? AND id=?",
                                (change.progress, latest["at"], change.status, latest["sid"], self.cid, change.id))
                 elif (not change.id and change.status == "active" and len(rows) < 20 and
                       len({e["day"] for e in sources}) >= 2 and
-                      not any(key & terms(r["topic"]) for r in rows)):
+                      not any(same_topic(change.topic, r["topic"]) for r in rows)):
                     db.execute("INSERT INTO living_goals(channel,id,topic,progress,updated,signal_id) "
                                "VALUES(?,?,?,?,?,?)", (self.cid, uuid.uuid4().hex[:8], change.topic,
                                                        change.progress, latest["at"], latest["sid"]))
 
-    def closed(self, topic, now):
-        return any(g["status"] == "done" and terms(g["topic"]) & terms(topic)
-                   for g in self.list(now, include_closed=True))
+    def closed(self, topic, now, goal_id=None):
+        tracks = self.list(now, include_closed=True)
+        if goal_id:
+            return not any(g["id"] == goal_id and g["status"] == "active" for g in tracks)
+        return any(g["status"] == "done" and same_topic(g["topic"], topic) for g in tracks)
+
+    def blocked(self, loop, now):
+        if not loop.loop_id.startswith("loop-mind-"):
+            return False
+        try:
+            data = json.loads(loop.summary or "{}")
+        except ValueError:
+            data = {}
+        return self.closed(loop.topic, now, data.get("goal_id"))
 
     def command(self, args, channel):
         if not self.cid or channel not in (self.cid, "cli"):

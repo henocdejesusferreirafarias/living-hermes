@@ -183,6 +183,23 @@ def _format_tool_catalog(tools: list[ToolDescriptor]) -> list[dict[str, Any]]:
     return catalog
 
 
+def _new_excerpt(parsed, exchanges, reads):
+    """Only relax approximate duplicate checks for a newly sourced passage."""
+    quote = parsed.get("new_excerpt")
+    if not isinstance(quote, str) or not 12 <= len(quote.strip()) <= 180:
+        return False
+    def normalize(value):
+        return " ".join(re.findall(r"\w+", value.casefold()))
+    phrase = normalize(quote)
+    if len(phrase) < 10 or phrase not in normalize(str(parsed.get("summary", ""))):
+        return False
+    if any(phrase in normalize(e.get("answered", "")) for e in exchanges):
+        return False
+    return any(r.get("tool") == "web_search" and not r.get("error") and
+               '"error":' not in r.get("output", "").lower() and phrase in normalize(r.get("output", ""))
+               for r in reads)
+
+
 def _has_public_result(output, expected):
     if isinstance(output, str):
         try:
@@ -300,6 +317,8 @@ class ReadOnlyAgentInvestigator:
                 "Iniciativa própria, sem pergunta nova. Compare com prior_exchange.answered. "
                 "Reencontrar a mesma fonte ou confirmar fatos conhecidos não é novidade. "
                 "Sem mudança concreta ou implicação nova e útil, has_new_info=false. "
+                "Se houver nova informação em assunto já tratado, inclua no JSON final new_excerpt com "
+                "um trecho novo de web_search (12 a 180 caracteres) também citado em summary, sem traduzir. "
                 "A mensagem precisa fazer sentido dias depois. Situe o assunto pelo nome e interesse "
                 "anterior, explique o que mudou e por que importa. Não mencione aviso ou gatilho. "
                 "Verifique a hipótese por ferramentas de leitura. Sem comprovação, has_new_info=false. "
@@ -401,6 +420,8 @@ class ReadOnlyAgentInvestigator:
                     and '"error":' not in step["output"].lower() for step in tool_history
                 ):
                     return fallback_result
+                if curiosity:
+                    result.verified_delta = _new_excerpt(parsed, base_context["prior_exchange"], tool_history)
                 return result
             return fallback_result
 
@@ -431,8 +452,8 @@ class ReadOnlyAgentInvestigator:
             "REGRA CRÍTICA para Open Loops vencidos (signal.kind == 'loop_due'): use ferramentas de leitura "
             "(como web_search, web_extract, session_search ou fact_store) para checar se existe NOVIDADE REAL e "
             "recente sobre o tópico. Se você pesquisar e NÃO houver novidade relevante em relação ao que o usuário "
-            "já sabe no resumo do loop, defina has_new_info=false e sugira next_check_at para +24h ou +48h para "
-            "NÃO incomodar o usuário à toa. Se você confirmar (via session_search, fact_store, e-mail ou web) que "
+            "já sabe no resumo do loop, defina has_new_info=false. Escolha next_check_at no futuro conforme "
+            "o prazo, o ritmo da fonte e quando uma mudança pode ocorrer. Se você confirmar que "
             "a pendência ou problema do Open Loop JÁ FOI RESOLVIDA ou concluída, defina resolve_loop=true e "
             "has_new_info=false para encerrar o loop silenciosamente.\n"
         )

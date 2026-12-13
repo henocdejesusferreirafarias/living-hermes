@@ -118,7 +118,14 @@ class OpenLoopManager:
     ) -> OpenLoop:
         current = now or datetime.now(timezone.utc)
         kind = decision.loop_kind if decision.loop_kind != "none" else "follow_up"
-        candidate = self._find_merge_candidate(signal, target_kind=kind, now=current)
+        candidate = None
+        if decision.merge_target and decision.merge_target != "new":
+            candidate = self.repo.get_loop(decision.merge_target)
+            if candidate and (candidate.status != "open" or candidate.origin_source == "initiative"
+                              or candidate.origin_channel != signal.channel_id):
+                candidate = None
+        elif decision.merge_target is None and not signal.metadata.get("memory_sweep"):
+            candidate = self._find_merge_candidate(signal, target_kind=kind, now=current)
         if candidate is not None:
             merged_entities = list(dict.fromkeys([*candidate.entities, *signal.entities]))[:12]
             candidate.entities = merged_entities

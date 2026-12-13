@@ -109,7 +109,7 @@ class Outbox:
                 return finish("cancelled", "mind_disabled")
             if loop and loop.loop_id.startswith("loop-mind-"):
                 if (not permitted(self.repo, self.config, loop, now)
-                        or Goals(self.repo, self.config).closed(loop.topic, now)):
+                        or Goals(self.repo, self.config).blocked(loop, now)):
                     return finish("cancelled", "goal_closed")
                 delay = Behavior(self.repo, self.config).delivery_delay(now)
                 if delay:

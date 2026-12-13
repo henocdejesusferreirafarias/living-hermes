@@ -333,9 +333,25 @@ class LivingScheduler:
         prefs = self.repo.list_preferences()
 
         # Layer 1 — Gate 1
-        g1_state = self.packer.pack_gate1(signal, matched_loops, user_card, prefs, now=current)
+        candidates = list(matched_loops)
+        if signal.kind == "conversation" and signal.channel_id and len(candidates) < 5:
+            recent = [lp for lp in self.repo.list_loops("open") if lp.origin_channel == signal.channel_id
+                      and lp.origin_source == signal.source and lp not in candidates
+                      and current-timedelta(hours=24) <= lp.updated_at <= current]
+            candidates.extend(recent[:5-len(candidates)])
+        g1_state = self.packer.pack_gate1(signal, candidates, user_card, prefs, now=current)
         self.repo.increment_budget(date_key, jev_calls=1)
         g1 = self.decision_engine.evaluate_gate1(g1_state)
+        if g1.merge_target is None and g1.engine_used in {"jev", "fallback_llm"} and not is_due_loop:
+            g1.merge_target = "new"
+        if g1.merge_target is not None:
+            visible = g1_state.get("matched_loops", [])
+            selected = next((lp for i, lp in enumerate(candidates) if g1.merge_target == f"item{i}"
+                             and i < len(visible) and visible[i].startswith(lp.loop_id+"|")
+                             and lp.origin_channel == signal.channel_id), None)
+            g1.merge_target = selected.loop_id if selected else "new"
+            if selected and selected not in matched_loops:
+                matched_loops.insert(0, selected)
         self.repo.save_signal(signal, gate1=g1, status=g1.urgency)
 
         active_loop: OpenLoop | None
@@ -366,6 +382,7 @@ class LivingScheduler:
                 has_future_due = active_loop.due_at is not None and active_loop.due_at > current
                 if (
                     active_loop.kind not in {"web_watch", "price_watch"}
+                    and not g1.creates_or_updates_loop
                     and active_loop.check_count >= 2
                     and not has_future_due
                 ):
@@ -523,7 +540,8 @@ class LivingScheduler:
             return {"handled_as_feedback": True, "reply": fb_reply}
 
         try:
-            Behavior(self.repo, self.config).observe(channel_id, user_text, current)
+            if not self.planner or not self.config.budgets.max_planning_calls_per_day:
+                Behavior(self.repo, self.config).observe(channel_id, user_text, current)
         except Exception as exc:
             logger.warning("Reaction unavailable: %s", type(exc).__name__)
         sig = self.signal_bus.from_conversation_turn(

@@ -224,7 +224,15 @@ class JevDecisionEngine:
         return res if isinstance(res, dict) else {}
 
     def evaluate_gate1(self, state: dict[str, Any]) -> Gate1Decision:
-        raw = self._query(state=state, questions=GATE1_QUESTIONS)
+        questions = GATE1_QUESTIONS
+        candidates = state.get("matched_loops") or []
+        if candidates and state.get("signal", {}).get("kind") != "loop_due":
+            choices = {"new": "Independent item or uncertain. Shared terms alone do not identify the same task."}
+            choices.update({f"item{i}": f"Same unresolved commitment as matched_loops[{i}], even if paraphrased."
+                            for i in range(len(candidates))})
+            questions = {**questions, "merge_target": {"type": "choice", "criteria": choices}}
+        raw = self._query(state=state, questions=questions)
+        target, _ = _extract_val_prob(raw.get("merge_target"), None)
         creates_loop, p_loop = _extract_val_prob(raw.get("creates_or_updates_loop"), False)
         loop_kind, _ = _extract_val_prob(raw.get("loop_kind"), "none")
         worth, p_worth = _extract_val_prob(raw.get("worth_investigating"), False)
@@ -232,6 +240,7 @@ class JevDecisionEngine:
         urgency, p_urg = _extract_val_prob(raw.get("urgency"), "ignore")
 
         return Gate1Decision(
+            merge_target=target if isinstance(target, str) else None,
             creates_or_updates_loop=bool(creates_loop),
             loop_kind=loop_kind,
             worth_investigating=bool(worth),

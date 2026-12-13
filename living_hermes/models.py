@@ -125,6 +125,7 @@ class OpenLoop(BaseModel):
 
 
 class Gate1Decision(BaseModel):
+    merge_target: str | None = None
     creates_or_updates_loop: bool
     loop_kind: LoopKind = "none"
     worth_investigating: bool
@@ -168,6 +169,7 @@ class InvestigationResult(BaseModel):
     has_new_info: bool = True
     resolve_loop: bool = False
     steps_taken: int = 0
+    verified_delta: bool = False
 
 
 class PendingApproval(BaseModel):
