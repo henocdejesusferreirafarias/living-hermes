@@ -215,6 +215,10 @@ class ReadOnlyAgentInvestigator:
         timeout_seconds = float(payload.get("timeout_seconds", 90.0))
         now: datetime = payload.get("now") or datetime.now(timezone.utc)
 
+        curiosity = sig.metadata.get("curiosity") is True
+        if curiosity:
+            max_steps = min(max_steps, 3)
+
         fallback_result = InvestigationResult(
             signal_id=sig.signal_id,
             loop_id=matched_loops[0].loop_id if matched_loops else None,
@@ -236,6 +240,10 @@ class ReadOnlyAgentInvestigator:
             except Exception:
                 raw_tools = []
         readonly_tools = select_readonly_tools(raw_tools, max_tools=self.max_catalog_tools)
+        if curiosity:
+            readonly_tools = [t for t in readonly_tools if t.name in {
+                "web_search", "session_search", "fact_store", "memory"
+            }]
         allowed_map = {t.name: t for t in readonly_tools}
         catalog = _format_tool_catalog(readonly_tools)
 
@@ -265,6 +273,11 @@ class ReadOnlyAgentInvestigator:
             "memory_context": memory_context[:1500],
         }
 
+        if curiosity:
+            base_context["research_rule"] = (
+                "Verifique a hipótese por ferramentas de leitura. Sem comprovação, has_new_info=false. "
+                "Não envie informações privadas a buscas externas. Cite a fonte e explique a utilidade."
+            )
         tool_history: list[dict[str, Any]] = []
         seen_calls: set[str] = set()
         started = time.monotonic()
@@ -347,6 +360,11 @@ class ReadOnlyAgentInvestigator:
                 steps_taken=step,
             )
             if result is not None:
+                if curiosity and not any(
+                    step.get("output") and step["output"].strip().lower() not in {"null", "none", "[]", "{}"}
+                    and '"error":' not in step["output"].lower() for step in tool_history
+                ):
+                    return fallback_result
                 return result
             return fallback_result
 

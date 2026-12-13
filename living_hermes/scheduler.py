@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from living_hermes.capability_watcher.selector import StreamToolSelector
 from living_hermes.capability_watcher.watcher import CapabilityWatcher, ToolDescriptor
 from living_hermes.config import LivingHermesConfig
+from living_hermes.cognition import Mind
 from living_hermes.decision.context_packer import ContextPacker
 from living_hermes.decision.engine import DecisionEngine
 from living_hermes.decision.policy_gate import PolicyGate
@@ -185,6 +186,7 @@ class LivingScheduler:
         memory_sweeper: MemorySweeper | None = None,
         max_compiles_per_tick: int = 12,
         planner: Planner | None = None,
+        mind: Mind | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -207,6 +209,7 @@ class LivingScheduler:
         self.selector = selector
         self.memory_sweeper = memory_sweeper
         self.planner = planner
+        self.mind = mind
         self.max_compiles_per_tick = max_compiles_per_tick
         self.owner_id = f"living-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self._stop_event = threading.Event()
@@ -572,6 +575,7 @@ class LivingScheduler:
                     self.repo.enqueue_signal(self.signal_bus.from_due_loop(loop, now=current))
             pending = _coalesce_probe_signals(self.inbox.ready(current))
             outcomes = [self.inbox.process(self, sig, current) for sig in pending]
+            reflection = "idle"
             if self.planner and self.config.budgets.max_planning_calls_per_day:
                 for loop in sorted((lp for lp in due if lp.origin_source == "initiative"),
                                    key=lambda lp: lp.next_check_at)[:3]:
@@ -587,6 +591,12 @@ class LivingScheduler:
                     outcomes.append({"loop_id": loop.loop_id, "status": status})
                     logger.info("initiative=%s result=%s", loop.loop_id, status)
                 self.planner.batch(current)
+                if self.mind and not outcomes and not released and not swept_loops:
+                    try:
+                        reflection = self.mind.tick(current, self)
+                    except Exception as exc:
+                        logger.warning("Reflection failed: %s", type(exc).__name__)
+                        reflection = "error"
             result: dict[str, Any] = {
                 "capabilities_changed": diff.changed,
                 "compiled_probes": compiled,
@@ -594,6 +604,7 @@ class LivingScheduler:
                 "memory_swept_loops": swept_loops,
                 "signals_processed": len(outcomes),
                 "outbox_deliveries": len(released),
+                "reflection": reflection,
                 "outcomes": outcomes,
             }
             if compile_errors:

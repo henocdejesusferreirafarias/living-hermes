@@ -155,6 +155,14 @@ class Planner:
 
     def review(self, loop, now, scheduler):
         """A fresh decision is mandatory, including when no external news is expected."""
+        spontaneous = loop.loop_id.startswith("loop-mind-")
+        if spontaneous and (loop.origin_channel != self.config.delivery.pinned_channel
+                            or self.config.delivery.routing_strategy != "pinned"
+                            or self.repo.get_runtime_setting("mind_enabled") is False
+                            or not self.config.budgets.max_reflections_per_day
+                            or loop.check_count >= 3):
+            self._close(loop, now)
+            return "closed"
         if scheduler.outbox.waiting(loop):
             return "queued"
         if self._muted(loop.topic) or loop.last_notified_at:
@@ -197,6 +205,8 @@ class Planner:
             return "invalid"
         if decision.decision == "investigate" and intent.kind == "investigate":
             signal = scheduler.signal_bus.from_due_loop(loop, now=now)
+            if spontaneous:
+                signal.metadata["curiosity"] = True
             finding = scheduler.investigator.investigate(signal, [loop], urgent=False, now=now)
             if not finding:
                 return "budget"
@@ -204,14 +214,25 @@ class Planner:
                 self._close(loop, now)
                 return "resolved"
             if finding.proposed_action or not finding.has_new_info or not finding.steps_taken:
+                if spontaneous:
+                    self._close(loop, now)
+                    return "no_news"
                 when = finding.next_check_at
                 if not when or not when.tzinfo or when <= now:
                     when = now + timedelta(hours=6)
                 scheduler._advance_due_loop(loop, now, when)
                 return "no_news"
             message = finding.summary.strip()
+            if spontaneous and finding.links:
+                link = next((lk.get("url", "") for lk in finding.links
+                             if str(lk.get("url", "")).startswith("https://")), "")
+                if link and link not in message:
+                    message += "\n" + link
         elif decision.decision == "ask" and intent.kind == "social":
             message = decision.message.strip()
+            if spontaneous and ("?" not in message or "://" in message):
+                self._close(loop, now)
+                return "invalid"
         else:
             return "invalid"
         if not message or "/living" in message.lower() or "apr-" in message.lower():

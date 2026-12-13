@@ -97,6 +97,13 @@ class Outbox:
             if row["loop_id"] and (not loop or loop.status != "open" or
                                    (loop.expires_at and loop.expires_at <= now)):
                 return finish("cancelled", "closed")
+            if loop and loop.loop_id.startswith("loop-mind-") and (
+                self.config.delivery.routing_strategy != "pinned" or
+                self.config.delivery.pinned_channel != loop.origin_channel or
+                self.repo.get_runtime_setting("mind_enabled") is False or
+                not self.config.budgets.max_reflections_per_day
+            ):
+                return finish("cancelled", "mind_disabled")
             if data["version"] and loop.updated_at.isoformat() != data["version"]:
                 return finish("cancelled", "rescheduled")
             if self.router.muted(data["topic"], loop):

@@ -37,6 +37,7 @@ class JevConfig(BaseModel):
 
 
 class BudgetConfig(BaseModel):
+    max_reflections_per_day: int = Field(default=3, ge=0, le=3)
     max_planning_calls_per_day: int = Field(default=24, ge=0, le=500)
     max_jev_calls_per_day: int = Field(default=500, ge=1)
     max_investigations_per_day: int = Field(default=25, ge=1)

@@ -9,6 +9,7 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from living_hermes.config import AutonomyCategoryConfig, LivingHermesConfig
+from living_hermes.cognition import mind_status
 from living_hermes.delivery.feedback import FeedbackInterpreter
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.loops.manager import OpenLoopManager
@@ -55,6 +56,9 @@ class LivingCommands:
         self._sync_runtime()
         parts = raw_args.strip().split()
         sub = parts[0].lower() if parts else "status"
+
+        if sub == "mind":
+            return mind_status(self.repo, self.config, parts[1:], channel_id)
 
         if sub == "queues":
             with self.repo.db.connect() as db:
@@ -162,7 +166,7 @@ class LivingCommands:
                 channel_id, "", f"{phrase} {parts[1]}"
             ) or "Assunto indisponível neste canal."
 
-        return "Uso: `/living <status|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
+        return "Uso: `/living <status|mind|queues|loops|probes|shadow|audit|mode shadow|live|autonomy|approve ID|reject ID|resolve ID|mute ID|pause|resume>`"
 
     def handle_tool_status(self, params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         return json.dumps({"status": self.handle_slash("status")})

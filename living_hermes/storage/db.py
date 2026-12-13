@@ -49,6 +49,28 @@ CREATE TABLE IF NOT EXISTS signals (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS reflection_runs (
+    day TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    created REAL NOT NULL,
+    scope TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'started',
+    loop_id TEXT,
+    notes TEXT,
+    PRIMARY KEY(day, slot)
+);
+
+CREATE TABLE IF NOT EXISTS model_usage (
+    day TEXT NOT NULL,
+    model TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    calls INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    measured INTEGER NOT NULL,
+    PRIMARY KEY(day,model,purpose)
+);
+
 CREATE TABLE IF NOT EXISTS event_inbox (
     signal_id TEXT PRIMARY KEY,
     state TEXT NOT NULL DEFAULT 'pending',

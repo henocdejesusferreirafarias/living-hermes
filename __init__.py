@@ -34,6 +34,7 @@ from living_hermes.investigator.agent_loop import ReadOnlyAgentInvestigator
 from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.intentions import Planner
+from living_hermes.cognition import Mind, record_usage
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
 from living_hermes.memory_bridge.sources import ProfileMemory
@@ -236,7 +237,7 @@ def register(ctx: Any) -> None:
         llm_facade = getattr(ctx, "llm", None)
         return llm_facade is not None and callable(getattr(llm_facade, "complete", None))
 
-    def _llm_complete(prompt: str) -> str:
+    def _llm_complete(prompt: str, purpose: str = "living-hermes") -> str:
         fn = getattr(ctx, "llm_complete", None)
         if callable(fn):
             return str(fn(prompt))
@@ -244,9 +245,10 @@ def register(ctx: Any) -> None:
         if llm_facade is not None and callable(getattr(llm_facade, "complete", None)):
             res = llm_facade.complete(
                 [{"role": "user", "content": prompt}],
-                purpose="living-hermes",
+                purpose=purpose,
                 timeout=60.0,
             )
+            record_usage(repo, config, purpose, res)
             if isinstance(res, dict) and "text" in res:
                 return str(res["text"])
             return str(getattr(res, "text", res))
@@ -320,6 +322,7 @@ def register(ctx: Any) -> None:
         selector=selector,
         memory_sweeper=memory_sweeper,
         planner=Planner(repo, config, _llm_complete) if _has_llm() else None,
+        mind=Mind(repo, config, _llm_complete) if _has_llm() else None,
     )
     set_cfg = getattr(ctx, "set_config", None)
     commands = LivingCommands(config, repo, loops, executor, set_config_fn=set_cfg if callable(set_cfg) else None)
