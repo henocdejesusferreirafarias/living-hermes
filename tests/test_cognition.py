@@ -189,3 +189,11 @@ def test_background_binds_profile_before_discovery_and_tick(tmp_db, repo):
     finally:
         s.stop_background()
     assert observed == ["owner", "owner"] and scope.get() is None
+
+
+def test_normalizes_nested_references_and_cancellation_conditions(tmp_db, repo):
+    answer = proposal(cancel_if=["Já resolveu", "O evento foi cancelado"])
+    answer["initiative"]["sources"] = answer.pop("sources")
+    s, _ = harness(tmp_db, repo, [answer])
+    assert s.run_tick([], NOW)["reflection"] == "scheduled"
+    assert "Já resolveu / O evento foi cancelado" in intentions(repo)[0].summary
