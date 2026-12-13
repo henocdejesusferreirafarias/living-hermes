@@ -63,6 +63,13 @@ def repeats(message, history):
         nums = numbers(text)
         if nums - numbers(answer):
             continue
+        # A paraphrase can repeat the same measurements with very few shared words.
+        measures = r"\d+(?:[.,]\d+)?\s*(?:[kmgt]b|fps|%|×)"
+        def units(value):
+            return {m.replace(" ", "").replace(",", ".") for m in re.findall(measures, value.casefold())}
+        values = units(text)
+        if len(values) >= 2 and values <= units(answer) and words & old and len(words-old) <= 3:
+            return True
         if text.strip().casefold() in answer.casefold() or (
             len(words) >= 4 and len(words & old) >= len(words)*0.8
         ) or (len(nums) >= 3 and len(words & old) >= 3 and len(words-old) <= 6):

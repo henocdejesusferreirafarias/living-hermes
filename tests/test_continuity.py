@@ -61,4 +61,6 @@ def test_repeat_rejected_before_gateway(tmp_db, repo):
     s.run_tick([], NOW+timedelta(hours=2))
     assert old in prompts[0] and not sent and not intentions(repo)
     assert repeats("Henoc, esse aviso confirma o que já vimos.", [])
+    assert repeats("Longshot 4.0 reduziu a pasta de 26 GB para 1,6 GB.",
+                   [{"answered": "No Longshot 4.0 a instalação caiu de 26 GB para 1,6 GB."}])
     assert not repeats("Longshot 4.1 corrigiu o problema no controle.", [{"answered": old}])
