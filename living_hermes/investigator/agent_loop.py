@@ -24,6 +24,7 @@ CORE_READONLY_TOOLS = (
     "web_search",
     "web_extract",
     "session_search",
+    "x_search",
     "fact_store",
     "memory",
     "read_file",
@@ -145,6 +146,20 @@ def is_safe_readonly_call(
     return True, "ok"
 
 
+def _tool_family(tool: ToolDescriptor) -> str:
+    name = tool.name.strip().lower()
+    if name.startswith("composio::"):
+        parts = name.split("::")
+        if len(parts) >= 3:
+            return f"composio:{parts[1]}:{parts[2]}"
+        return f"composio:{parts[1]}" if len(parts) >= 2 else "composio"
+    if name.startswith("mcp__"):
+        parts = name.split("__")
+        return f"mcp:{parts[1]}" if len(parts) >= 2 else "mcp"
+    ts = (tool.toolset or "").strip().lower()
+    return ts.split(":", 1)[0] if ts else "default"
+
+
 def select_readonly_tools(tools: list[ToolDescriptor], max_tools: int = 20) -> list[ToolDescriptor]:
     safe = [t for t in tools if is_safe_readonly_descriptor(t)]
     by_name = {t.name: t for t in safe}
@@ -156,12 +171,33 @@ def select_readonly_tools(tools: list[ToolDescriptor], max_tools: int = 20) -> l
             ordered.append(by_name[core_name])
             seen.add(core_name)
 
+    if len(ordered) >= max_tools:
+        return ordered[:max_tools]
+
+    # Round-robin across tool families so high-volume namespaces (e.g. composio::gmail::*)
+    # cannot crowd out other read-only families before max_tools is reached.
+    families: dict[str, list[ToolDescriptor]] = {}
     for t in sorted(safe, key=lambda x: x.name):
-        if t.name not in seen:
-            ordered.append(t)
-            seen.add(t.name)
-        if len(ordered) >= max_tools:
+        if t.name in seen:
+            continue
+        families.setdefault(_tool_family(t), []).append(t)
+
+    family_keys = sorted(families)
+    round_idx = 0
+    while len(ordered) < max_tools:
+        added_this_round = False
+        for key in family_keys:
+            bucket = families[key]
+            if round_idx < len(bucket):
+                t = bucket[round_idx]
+                ordered.append(t)
+                seen.add(t.name)
+                added_this_round = True
+                if len(ordered) >= max_tools:
+                    break
+        if not added_this_round:
             break
+        round_idx += 1
 
     return ordered[:max_tools]
 

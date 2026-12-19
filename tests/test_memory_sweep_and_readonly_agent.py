@@ -751,3 +751,27 @@ def test_stale_non_watch_loop_auto_expires_after_two_deferred_checks(
     assert res["outcomes"][0]["status"] == "loop_expired_stale"
     updated = repo.get_loop("loop-stale-1")
     assert updated is not None and updated.status == "expired"
+
+
+def test_select_readonly_tools_prioritizes_x_search_and_diversifies_families():
+    tools = [
+        ToolDescriptor(name="web_search", toolset="web", description="Search the web"),
+        ToolDescriptor(name="web_extract", toolset="web", description="Extract page"),
+        ToolDescriptor(name="x_search", toolset="x_search", description="Search X posts"),
+        ToolDescriptor(name="a2a_list", toolset="a2a", description="List agents"),
+        ToolDescriptor(name="whiteboard_list", toolset="whiteboard", description="List boards"),
+    ] + [
+        ToolDescriptor(
+            name=f"composio::gmail::acct1::GMAIL_GET_ITEM_{i:02d}",
+            toolset="composio:gmail:acct1",
+            description="Get gmail item",
+        )
+        for i in range(25)
+    ]
+
+    selected = select_readonly_tools(tools, max_tools=10)
+    names = [t.name for t in selected]
+    assert names[:3] == ["web_search", "web_extract", "x_search"]
+    assert "a2a_list" in names
+    assert "whiteboard_list" in names
+    assert len(selected) == 10

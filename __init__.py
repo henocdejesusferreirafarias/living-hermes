@@ -104,7 +104,11 @@ def _load_config(ctx: Any) -> LivingHermesConfig:
     return LivingHermesConfig()
 
 
+_BUILTIN_DISCOVERY_ATTEMPTED = False
+
+
 def _discover_hermes_tools(ctx: Any) -> list[ToolDescriptor]:
+    global _BUILTIN_DISCOVERY_ATTEMPTED
     getter = getattr(ctx, "list_tools", None)
     if callable(getter):
         descriptors: list[ToolDescriptor] = []
@@ -126,6 +130,15 @@ def _discover_hermes_tools(ctx: Any) -> list[ToolDescriptor]:
         from tools.registry import registry  # type: ignore[import-not-found]
 
         tool_map = registry.get_tool_to_toolset_map() or {}
+        if (not tool_map or "web_search" not in tool_map) and not _BUILTIN_DISCOVERY_ATTEMPTED:
+            _BUILTIN_DISCOVERY_ATTEMPTED = True
+            try:
+                from tools.registry import discover_builtin_tools  # type: ignore[import-not-found]
+
+                discover_builtin_tools()
+                tool_map = registry.get_tool_to_toolset_map() or {}
+            except Exception:
+                pass
         for name, toolset in tool_map.items():
             schema = registry.get_schema(name) or {}
             descriptors.append(

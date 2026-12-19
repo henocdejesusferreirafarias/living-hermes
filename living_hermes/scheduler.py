@@ -241,16 +241,40 @@ class LivingScheduler:
                 return False
             self._stop_event.clear()
 
-            cached_tools = None
+            cached_tools: list[ToolDescriptor] | None = None
             scan_at = 0.0
+            fast_retries = 0
+            core_web_tools = {"web_search", "web_extract"}
 
             def _cycle() -> None:
-                nonlocal cached_tools, scan_at
+                nonlocal cached_tools, scan_at, fast_retries
                 # Registration may run before the first authenticated gateway turn.
                 with profile_scope():
+                    if cached_tools is not None:
+                        latest = self.repo.get_latest_capability_snapshot()
+                        latest_tools = latest.get("tools") if isinstance(latest, dict) else None
+                        if isinstance(latest_tools, dict) and len(latest_tools) > len(cached_tools):
+                            # Another hook (e.g. on_session_end after warmup) saw a richer registry;
+                            # do not overwrite it with a stale cold-start snapshot.
+                            cached_tools = None
                     if cached_tools is None or time.monotonic() >= scan_at:
-                        cached_tools = tools_provider_fn()
-                        scan_at = time.monotonic() + self.config.capability_scan_interval_seconds
+                        cached_tools = list(tools_provider_fn() or [])
+                        names = {t.name for t in cached_tools}
+                        latest = self.repo.get_latest_capability_snapshot()
+                        latest_tools = latest.get("tools") if isinstance(latest, dict) else None
+                        prev_count = len(latest_tools) if isinstance(latest_tools, dict) else 0
+                        incomplete = (
+                            not cached_tools
+                            or not (core_web_tools <= names)
+                            or prev_count > len(cached_tools)
+                        )
+                        if incomplete and fast_retries < 3:
+                            fast_retries += 1
+                            retry_delay = min(self.config.capability_scan_interval_seconds, 60)
+                            scan_at = time.monotonic() + retry_delay
+                        else:
+                            fast_retries = 0
+                            scan_at = time.monotonic() + self.config.capability_scan_interval_seconds
                     self.run_tick(cached_tools, owner=self.owner_id)
 
             def _worker() -> None:

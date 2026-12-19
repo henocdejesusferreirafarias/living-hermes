@@ -660,3 +660,183 @@ def test_post_llm_call_skips_duplicate_loop_when_hermes_schedules_cronjob(tmp_pa
         assistant_message="Beleza, vamos ficar de olho.",
     )
     assert "DETRAN-MA" in ctx.commands["living"]("loops")
+
+
+def test_discover_hermes_tools_runs_builtin_discovery_once_when_web_search_missing(monkeypatch):
+    import sys
+    import types
+
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("living_hermes_discover_test", root / "__init__.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    discover_calls = []
+
+    class FakeRegistry:
+        def __init__(self):
+            self.map = {"living_status": "living_hermes"}
+
+        def get_tool_to_toolset_map(self):
+            return dict(self.map)
+
+        def get_schema(self, name):
+            return {"description": f"desc {name}", "parameters": {}}
+
+    fake_reg = FakeRegistry()
+
+    def fake_discover():
+        discover_calls.append(1)
+        fake_reg.map["web_search"] = "web"
+        fake_reg.map["web_extract"] = "web"
+
+    fake_tools_pkg = types.ModuleType("tools")
+    fake_registry_mod = types.ModuleType("tools.registry")
+    setattr(fake_registry_mod, "registry", fake_reg)
+    setattr(fake_registry_mod, "discover_builtin_tools", fake_discover)
+
+    monkeypatch.setitem(sys.modules, "tools", fake_tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.registry", fake_registry_mod)
+    monkeypatch.setattr(mod, "discover_composio_tools", lambda: [])
+
+    class BareCtx:
+        pass
+
+    tools = mod._discover_hermes_tools(BareCtx())
+    names = {t.name for t in tools}
+    assert {"web_search", "web_extract", "living_status"} <= names
+    assert len(discover_calls) == 1
+
+    # Second call does not re-run discovery even if web_search were removed
+    fake_reg.map.pop("web_search", None)
+    mod._discover_hermes_tools(BareCtx())
+    assert len(discover_calls) == 1
+
+
+def test_background_scheduler_invalidates_stale_cached_tools_when_snapshot_is_richer(
+    tmp_db: DatabaseManager, repo: StorageRepository, monkeypatch
+):
+    import threading
+    from living_hermes.capability_watcher.watcher import ToolDescriptor
+
+    cfg = LivingHermesConfig(mode="live", tick_interval_seconds=10, capability_scan_interval_seconds=900)
+
+    class DummyDecision:
+        def evaluate_gate1(self, state):
+            return Gate1Decision(creates_or_updates_loop=False, worth_investigating=False, relevance=0.1, urgency="ignore")
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=False, notification_value=0.1)
+
+    sched = _build_scheduler(
+        tmp_db, repo, cfg, DummyDecision(),
+        investigator_fn=lambda p: InvestigationResult(signal_id=p["signal"].signal_id, topic="t", summary="s"),
+    )
+
+    partial = [ToolDescriptor(name="living_status", toolset="living_hermes", description="status")]
+    full = [
+        ToolDescriptor(name="web_search", toolset="web", description="Search web"),
+        ToolDescriptor(name="web_extract", toolset="web", description="Extract page"),
+        ToolDescriptor(name="living_status", toolset="living_hermes", description="status"),
+    ]
+    provider_calls = 0
+    tick_seen: list[int] = []
+    first_done = threading.Event()
+    second_done = threading.Event()
+
+    def provider():
+        nonlocal provider_calls
+        provider_calls += 1
+        return partial if provider_calls == 1 else full
+
+    orig_wait = sched._stop_event.wait
+    waits = 0
+
+    def fast_wait(timeout=None):
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            # Simulate on_session_end saving the richer 3-tool snapshot between tick 1 and tick 2
+            repo.save_capability_snapshot("fp-full", {t.name: t.toolset for t in full})
+            first_done.set()
+            return False
+        sched._stop_event.set()
+        second_done.set()
+        return True
+
+    def fake_run_tick(tools, **kwargs):
+        tick_seen.append(len(tools))
+        return {}
+
+    monkeypatch.setattr(sched._stop_event, "wait", fast_wait)
+    monkeypatch.setattr(sched, "run_tick", fake_run_tick)
+
+    assert sched.start_background(provider, initial_delay_seconds=0.0) is True
+    assert first_done.wait(3.0)
+    assert second_done.wait(3.0)
+    sched.stop_background(timeout=2.0)
+    monkeypatch.setattr(sched._stop_event, "wait", orig_wait)
+
+    assert provider_calls == 2
+    assert tick_seen == [1, 3]
+
+
+def test_background_scheduler_fast_retries_incomplete_cold_start_scan(
+    tmp_db: DatabaseManager, repo: StorageRepository, monkeypatch
+):
+    import threading
+    from living_hermes.capability_watcher.watcher import ToolDescriptor
+
+    cfg = LivingHermesConfig(mode="live", tick_interval_seconds=10, capability_scan_interval_seconds=900)
+
+    class DummyDecision:
+        def evaluate_gate1(self, state):
+            return Gate1Decision(creates_or_updates_loop=False, worth_investigating=False, relevance=0.1, urgency="ignore")
+
+        def evaluate_gate2(self, state):
+            return Gate2Decision(should_notify_now=False, notification_value=0.1)
+
+    sched = _build_scheduler(
+        tmp_db, repo, cfg, DummyDecision(),
+        investigator_fn=lambda p: InvestigationResult(signal_id=p["signal"].signal_id, topic="t", summary="s"),
+    )
+
+    partial = [ToolDescriptor(name="living_status", toolset="living_hermes", description="status")]
+    full = [
+        ToolDescriptor(name="web_search", toolset="web", description="Search web"),
+        ToolDescriptor(name="web_extract", toolset="web", description="Extract page"),
+    ]
+    provider_calls = 0
+    tick_seen: list[int] = []
+    done = threading.Event()
+    now_mono = [1000.0]
+
+    def provider():
+        nonlocal provider_calls
+        provider_calls += 1
+        return partial if provider_calls == 1 else full
+
+    waits = 0
+
+    def fast_wait(timeout=None):
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            # Advance only 61s — well below 900s capability_scan_interval_seconds
+            now_mono[0] += 61.0
+            return False
+        sched._stop_event.set()
+        done.set()
+        return True
+
+    monkeypatch.setattr(sched._stop_event, "wait", fast_wait)
+    monkeypatch.setattr(sched, "run_tick", lambda tools, **kwargs: tick_seen.append(len(tools)) or {})
+    monkeypatch.setattr("living_hermes.scheduler.time.monotonic", lambda: now_mono[0])
+
+    assert sched.start_background(provider, initial_delay_seconds=0.0) is True
+    assert done.wait(3.0)
+    sched.stop_background(timeout=2.0)
+
+    assert provider_calls == 2
+    assert tick_seen == [1, 2]
