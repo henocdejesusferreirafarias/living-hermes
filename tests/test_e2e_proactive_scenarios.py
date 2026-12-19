@@ -15,7 +15,7 @@ from living_hermes.investigator.executor import ActionExecutor
 from living_hermes.investigator.runner import HermesInvestigator
 from living_hermes.loops.manager import OpenLoopManager
 from living_hermes.memory_bridge.bridge import MemoryBridge
-from living_hermes.models import ChannelActivity, InvestigationResult
+from living_hermes.models import ChannelActivity, InvestigationResult, Signal
 from living_hermes.probes.compiler import ProbeCompiler
 from living_hermes.probes.runner import ProbeRunner
 from living_hermes.scheduler import LivingScheduler
@@ -118,3 +118,83 @@ def test_proactive_cinema_and_detran_end_to_end(tmp_db: DatabaseManager, repo: S
     assert "20h30" in delivered[0]["txt"]
     assert "Não achei saída extra confirmada" in delivered[0]["txt"]
     assert "11/12" in delivered[0]["txt"]  # self-follow-up scheduled 5 days later
+
+
+class ContradictoryUrgentJevClient:
+    """Simulates Gate 1 returning urgency=urgent_interrupt with worth_investigating=False."""
+
+    def system_one(self, state: dict, questions: dict):
+        if "creates_or_updates_loop" in questions:
+            return {
+                "creates_or_updates_loop": {"value": True, "probability": 0.53},
+                "loop_kind": {"value": "web_watch", "probability": 0.53},
+                "worth_investigating": {"value": False, "probability": 0.47},
+                "relevance": {"value": 0.5625},
+                "urgency": {"value": "urgent_interrupt", "probability": 0.53},
+            }
+        return {
+            "should_notify_now": {"value": True, "probability": 0.91},
+            "notification_value": {"value": 0.88},
+            "action_risk": {"value": "read_only", "probability": 0.99},
+            "auto_execute_safe": {"value": False, "probability": 0.0},
+        }
+
+
+def test_urgent_interrupt_is_not_dropped_when_worth_investigating_is_false(
+    tmp_db: DatabaseManager, repo: StorageRepository
+):
+    cfg = LivingHermesConfig(mode="live")
+    now = datetime(2026, 12, 19, 7, 26, tzinfo=timezone.utc)
+    delivered: list[dict] = []
+    investigated: list[dict] = []
+
+    repo.touch_channel(ChannelActivity(channel_id="whatsapp:henoc", platform="whatsapp", last_seen_at=now, supports_buttons=False))
+
+    def fake_investigator(ctx: dict) -> InvestigationResult:
+        sig = ctx["signal"]
+        investigated.append(ctx)
+        return InvestigationResult(
+            signal_id=sig.signal_id,
+            topic=sig.title,
+            summary="Reset do Codex anunciado para hoje até 21h (Fortaleza).",
+            facts=["Post de thsottiaux em 19/12/2026 às 02h41 (Fortaleza)."],
+            unconfirmed_gaps=[],
+            recommended_next_step="Aproveitar a cota antes do reset.",
+            next_check_at=now + timedelta(hours=12),
+        )
+
+    watcher = CapabilityWatcher(repo, cfg)
+    compiler = ProbeCompiler(repo, lambda _p: "{}", lambda _n, _a: {})
+    probe_runner = ProbeRunner(repo, lambda _n, _a: {}, compiler)
+    bus = SignalBus(repo)
+    loops = OpenLoopManager(repo)
+    memory = MemoryBridge(repo, memory_reader_fn=lambda _q: "Henoc acompanha resets do Codex.")
+    packer = ContextPacker(cfg.jev.max_state_chars)
+    jev = JevDecisionEngine(cfg.jev, client_factory=lambda: ContradictoryUrgentJevClient())
+    gate = PolicyGate(cfg)
+    investigator = HermesInvestigator(cfg, repo, memory, fake_investigator)
+    executor = ActionExecutor(cfg, repo, lambda _n, _a: {})
+    router = OmnichannelRouter(cfg, repo, send_fn=lambda cid, txt, btns: delivered.append({"cid": cid, "txt": txt}))
+    feedback = FeedbackInterpreter(repo, loops, executor)
+
+    scheduler = LivingScheduler(
+        cfg, tmp_db, repo, watcher, compiler, probe_runner, bus, loops,
+        memory, packer, jev, gate, investigator, executor, router, feedback,
+    )
+
+    sig = Signal(
+        signal_id="sig-codex-urgent-test",
+        source="probe:codex-resets",
+        kind="feed",
+        title="Codex: reset agendado",
+        body="Reset anunciado para hoje até 21h (Fortaleza).",
+        actor="thsottiaux",
+        url="https://x.com/thsottiaux/status/2134162240869916889",
+        created_at=now,
+    )
+    res = scheduler.process_signal(sig, now=now)
+
+    assert len(investigated) == 1
+    assert len(delivered) == 1
+    assert delivered[0]["cid"] == "whatsapp:henoc"
+    assert res["status"] == "processed"

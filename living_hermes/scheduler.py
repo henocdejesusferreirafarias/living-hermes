@@ -375,7 +375,12 @@ class LivingScheduler:
             and active_loop.kind in {"web_watch", "price_watch"}
             and g1.urgency != "ignore"
         )
-        if not should_check_web_watch and (not g1.worth_investigating or g1.urgency in {"ignore", "defer"}):
+        skip_investigation = (
+            not should_check_web_watch
+            and g1.urgency != "urgent_interrupt"
+            and (not g1.worth_investigating or g1.urgency in {"ignore", "defer"})
+        )
+        if skip_investigation:
             final_status: str = g1.urgency
             if is_due_loop and active_loop is not None:
                 self._advance_due_loop(active_loop, current)
