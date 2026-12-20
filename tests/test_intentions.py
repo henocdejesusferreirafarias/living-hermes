@@ -134,3 +134,68 @@ def test_approve_once_across_commands_and_chat(tmp_db, repo):
         a.result()
         b.result()
     assert len(calls) == 1 and repo.get_approval("apr-2").status == "pending"
+
+
+def test_plan_normalizes_null_and_list_fields():
+    from living_hermes.loops.intentions import Plan
+
+    parsed = Plan.model_validate({
+        "cancel": None,
+        "schedule": [{
+            "topic": "Seminário",
+            "reason": ["Confirmar horário", "Ver sala"],
+            "cancel_if": ["Cancelado", "Já ocorreu"],
+            "kind": "social",
+            "check_at": "2026-12-14T14:00:00-03:00",
+            "expires_at": "2026-12-16T17:00:00Z",
+            "replaces": "",
+            "turn": None,
+        }],
+    })
+    assert parsed.cancel == []
+    assert parsed.schedule[0].reason == "Confirmar horário / Ver sala"
+    assert parsed.schedule[0].cancel_if == "Cancelado / Já ocorreu"
+    assert parsed.schedule[0].replaces is None
+    assert parsed.schedule[0].turn == 0
+    assert Plan.model_validate({"cancel": None, "schedule": None}).schedule == []
+
+
+def test_planning_usage_uses_local_timezone_and_respects_backoff(tmp_db, repo, caplog):
+    import logging
+
+    calls = []
+    responses = [{"schedule": "bad-type"}, {"cancel": [], "schedule": []}]
+    cfg = LivingHermesConfig(mode="live")
+    cfg.delivery.timezone = "America/Fortaleza"
+    s = _build_scheduler(tmp_db, repo, cfg, FallbackDecisionEngine(),
+                         lambda _: pytest.fail("unexpected investigation"), sent=[])
+
+    def complete(prompt):
+        calls.append(prompt)
+        return json.dumps(responses.pop(0))
+
+    s.planner = Planner(repo, cfg, complete)
+
+    # 2026-12-20T01:57Z is 2026-12-19 22:57 in America/Fortaleza.
+    late_local = datetime(2026, 12, 20, 1, 57, tzinfo=timezone.utc)
+    repo.set_runtime_setting("planning_usage", {"day": "2026-12-19", "count": 24}, now=late_local)
+    s.ingest_conversation(CID, "telegram", "Primeiro aviso", now=late_local)
+    s.planner.batch(late_local + timedelta(minutes=1))
+    assert len(calls) == 0  # Still Dec 19 in Fortaleza!
+
+    # 2026-12-20T03:05Z is 2026-12-20 00:05 in America/Fortaleza -> fresh quota.
+    next_local = datetime(2026, 12, 20, 3, 5, tzinfo=timezone.utc)
+    with caplog.at_level(logging.WARNING, logger="living_hermes.intentions"):
+        s.planner.batch(next_local)
+    assert len(calls) == 1
+    assert any("ValidationError" in r.getMessage() and "schedule" in r.getMessage() for r in caplog.records)
+
+    # A new turn 1 min later must NOT bypass the 5-minute retry backoff.
+    s.ingest_conversation(CID, "telegram", "Segundo aviso", now=next_local + timedelta(seconds=10))
+    s.planner.batch(next_local + timedelta(minutes=2))
+    assert len(calls) == 1
+
+    # Once backoff expires, both turns run together in one batch.
+    s.planner.batch(next_local + timedelta(minutes=6))
+    assert len(calls) == 2
+    assert repo.get_runtime_setting("planning_usage") == {"day": "2026-12-20", "count": 2}

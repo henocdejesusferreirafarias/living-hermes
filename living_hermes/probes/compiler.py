@@ -83,6 +83,8 @@ class ProbeCompiler:
 
     def _dry_run_inspect(self, recipe: ProbeRecipe) -> tuple[bool, Any]:
         raw = self.tool_invoker_fn(recipe.tool_name, _render_args(recipe.args_template, None))
+        if isinstance(raw, dict) and raw.get("error"):
+            return False, raw
         items = extract_by_path(raw, recipe.items_path)
         if not isinstance(items, list):
             return False, raw

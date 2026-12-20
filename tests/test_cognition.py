@@ -198,3 +198,31 @@ def test_normalizes_nested_references_and_cancellation_conditions(tmp_db, repo):
     s, _ = harness(tmp_db, repo, [answer])
     assert s.run_tick([], NOW)["reflection"] == "scheduled"
     assert "Já resolveu / O evento foi cancelado" in intentions(repo)[0].summary
+
+
+def test_dream_prompt_describes_patterns_and_ignores_other_channel_queue(tmp_db, repo, caplog):
+    import logging
+    from living_hermes.cognition import Dream
+
+    assert Dream.model_validate({"patterns": None, "goals": None}).patterns == []
+    s, calls = harness(tmp_db, repo, [
+        {"patterns": [{"hypothesis": "Interesse recorrente em seminários", "sources": [0, 1]}], "goals": []}
+    ])
+    other = "agent:main:local:dm:other"
+    other_sig = Signal(signal_id="other-1", channel_id=other, source="channel:local",
+                       kind="conversation", body="Usuário: oi", created_at=NIGHT)
+    repo.save_signal(other_sig)
+    s.planner.enqueue(other_sig)
+
+    with caplog.at_level(logging.INFO, logger="living_hermes.cognition"):
+        assert s.run_tick([], NIGHT)["reflection"] == "consolidated"
+    assert '"hypothesis"' in calls[0][0]
+    assert '"sources"' in calls[0][0]
+
+    # Repeated skips for the same (day, slot, reason) log only once.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="living_hermes.cognition"):
+        assert s.run_tick([], NIGHT + timedelta(minutes=1))["reflection"] == "limit"
+        assert s.run_tick([], NIGHT + timedelta(minutes=2))["reflection"] == "limit"
+    skip_logs = [r.getMessage() for r in caplog.records if "skipped=limit" in r.getMessage()]
+    assert len(skip_logs) == 1

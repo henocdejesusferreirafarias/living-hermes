@@ -27,7 +27,17 @@ class Pattern(BaseModel):
 class Dream(BaseModel):
     watches: object = None
     goals: list[Progress] = Field(default_factory=list, max_length=3)
-    patterns: list[Pattern] = Field(max_length=3)
+    patterns: list[Pattern] = Field(default_factory=list, max_length=3)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize(cls, data):
+        if not isinstance(data, dict):
+            return data
+        for key in ("patterns", "goals"):
+            if key in data and data[key] is None:
+                data[key] = []
+        return data
 
 
 class Thought(BaseModel):
@@ -142,6 +152,14 @@ def _safe(text):
 class Mind:
     def __init__(self, repo, config, complete):
         self.repo, self.config, self.complete = repo, config, complete
+        self._last_skip = None
+
+    def _skip(self, day, slot, reason):
+        key = (day, slot, reason)
+        if self._last_skip != key:
+            self._last_skip = key
+            log.info("Reflection slot=%s skipped=%s", slot, reason)
+        return reason
 
     def _episodes(self, channel, now):
         with self.repo.db.connect() as db:
@@ -187,24 +205,24 @@ class Mind:
                        (ts - 7 * 86400,))
             runs = db.execute("SELECT * FROM reflection_runs WHERE day=?", (day,)).fetchall()
             if len(runs) >= self.config.budgets.max_reflections_per_day or any(r["slot"] == slot for r in runs):
-                return "limit"
+                return self._skip(day, slot, "limit")
             if not dream and any(r["slot"] != "dream" and ts-r["created"] < 14400 for r in runs):
-                return "cooldown"
-            if db.execute("SELECT 1 FROM planning_queue LIMIT 1").fetchone():
-                return "busy"
+                return self._skip(day, slot, "cooldown")
+            if db.execute("SELECT 1 FROM planning_queue WHERE channel_id=? LIMIT 1", (cid,)).fetchone():
+                return self._skip(day, slot, "busy")
             if db.execute("SELECT 1 FROM signals WHERE kind='conversation' AND channel_id=? AND created_at>? LIMIT 1",
                           (cid, (now - timedelta(minutes=30)).isoformat())).fetchone():
-                return "busy"
+                return self._skip(day, slot, "busy")
             previous = db.execute(
                 "SELECT * FROM reflection_runs WHERE scope=? AND slot='dream' AND outcome='consolidated' "
                 "ORDER BY created DESC LIMIT 1", (scope,)
             ).fetchone()
         profile = Behavior(self.repo, self.config).profile(now)
         if not dream and sum(bool(r["loop_id"]) for r in runs) >= profile["limit"]:
-            return "cooldown"
+            return self._skip(day, slot, "cooldown")
         usage = self.repo.get_budget(now.date().isoformat())
         if not dream and usage["notifications_sent"] >= self.config.budgets.max_notifications_per_day:
-            return "cap"
+            return self._skip(day, slot, "cap")
         episodes = self._episodes(cid, now)
         goals = Goals(self.repo, self.config)
         tracks = goals.list(now, include_closed=True)
@@ -219,15 +237,16 @@ class Mind:
                                  "text": g["topic"]+" — "+g["progress"], "sid": g["signal_id"],
                                  "at": g["updated"], "answered": g["previous"]})
         if not episodes or (dream and not active and len({e["day"] for e in episodes}) < 2):
-            return "no_history"
+            return self._skip(day, slot, "no_history")
         digest = hashlib.sha256(json.dumps(episodes, sort_keys=True).encode()).hexdigest()
         if dream and previous and previous["fingerprint"] == digest:
-            return "unchanged"
+            return self._skip(day, slot, "unchanged")
         loops = [lp for lp in self.repo.list_loops(status=None)
                  if lp.origin_channel == cid and (lp.status == "open" or lp.updated_at > now-timedelta(days=7))]
         if not dream and sum(lp.status == "open" and lp.loop_id.startswith("loop-mind-")
                              for lp in loops) >= profile["limit"]:
-            return "pending"
+            return self._skip(day, slot, "pending")
+        self._last_skip = None
         context = {"episodes": {i: {k: e[k] for k in ("day", "text", "answered") if not dream or k != "answered"}
                                 for i, e in enumerate(episodes)},
                    "goals": [{k: g[k] for k in ("id", "topic", "progress", "previous", "status")} for g in tracks],
@@ -338,8 +357,10 @@ class Mind:
             'Use id vazio para criar. Para atualizar, use id existente '
             'e cite a nova fala que mostra avanço ou decisão. Marque done só por conclusão ou abandono explícito. '
             'Nunca reabra done. Não deduza progresso de silêncio. Resuma a decisão concreta em progress. '
-            'Formato {"patterns":[],"goals":[{"id":"","topic":"...","progress":"...","status":"active",'
-            '"sources":[0,3],"anchors":["trecho 0","trecho 3"]}]}. Sem base use {"patterns":[],"goals":[]}.'
+            'Formato {"patterns":[{"hypothesis":"...","sources":[0,3]}],"goals":[{"id":"","topic":"...","progress":"...","status":"active",'
+            '"sources":[0,3],"anchors":["trecho 0","trecho 3"]}]}. Cada item de patterns deve ser um objeto '
+            'com hypothesis (string, 8 a 180 caracteres) e sources (lista de 2 a 5 índices inteiros de dias diferentes), nunca uma string solta. '
+            'Sem base use {"patterns":[],"goals":[]}.'
         ) if dream else (
             'Compare goals ativos, decisões anteriores (previous), progresso e episódios datados. '
             'Busque um próximo passo útil ou mudança externa que afete a decisão. Ignore done. '

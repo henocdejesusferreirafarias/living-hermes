@@ -641,7 +641,12 @@ class LivingScheduler:
                     try:
                         status = self.planner.review(loop, current, self)
                     except Exception as exc:
-                        logger.warning("Review failed for %s: %s", loop.loop_id, type(exc).__name__)
+                        from pydantic import ValidationError
+                        if isinstance(exc, ValidationError):
+                            errs = [(e["loc"], e["type"]) for e in exc.errors(include_input=False)[:5]]
+                            logger.warning("Review failed for %s: ValidationError %s", loop.loop_id, errs)
+                        else:
+                            logger.warning("Review failed for %s: %s", loop.loop_id, type(exc).__name__)
                         status = "error"
                     if status in {"invalid", "error", "blocked", "budget"}:
                         fresh = self.repo.get_loop(loop.loop_id)

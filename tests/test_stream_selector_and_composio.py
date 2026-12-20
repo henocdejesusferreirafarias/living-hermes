@@ -247,3 +247,42 @@ def test_probe_compiler_refines_from_live_json_sample_on_first_mismatch(repo: St
     assert calls == 2
     assert rec.recipe.items_path == "data.messages"
     assert rec.recipe.field_map.id == "messageId"
+
+
+def test_stream_selector_excludes_mobile_device_and_camelcase_session_id():
+    tools = [
+        ToolDescriptor(name="mobile_calendar_events", toolset="mobile_device", description="Read phone calendar events"),
+        ToolDescriptor(name="mobile_reminders_list", toolset="mobile_device", description="Read phone reminders"),
+        ToolDescriptor(
+            name="mcp__WhatsApp__SessionGetChats",
+            toolset="mcp-WhatsApp",
+            description="List recent chats",
+            parameters={"type": "object", "required": ["sessionId"]},
+        ),
+        ToolDescriptor(
+            name="mcp__WhatsApp__MessageList",
+            toolset="mcp-WhatsApp",
+            description="List persisted messages",
+            parameters={"type": "object", "required": ["sessionId"]},
+        ),
+    ]
+    assert StreamToolSelector(None, max_per_source=2).select(tools) == []
+
+
+def test_dry_run_inspect_rejects_error_payload_even_with_empty_list(repo: StorageRepository):
+    from living_hermes.models import ProbeFieldMap, ProbeRecipe
+
+    recipe = ProbeRecipe(
+        probe_id="bad-mobile",
+        tool_name="mobile_reminders_list",
+        source_kind="tasks",
+        items_path="current_access.devices",
+        field_map=ProbeFieldMap(id="id", title="title"),
+    )
+    compiler = ProbeCompiler(
+        repo=repo,
+        llm_complete_fn=lambda _: "{}",
+        tool_invoker_fn=lambda n, a: {"error": "No device paired", "current_access": {"devices": []}},
+    )
+    ok, _ = compiler._dry_run_inspect(recipe)
+    assert ok is False

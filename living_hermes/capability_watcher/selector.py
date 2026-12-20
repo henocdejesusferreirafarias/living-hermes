@@ -45,6 +45,7 @@ EXCLUDED_TOOLSETS = {
     "x_search",
     "mcp-rea",
     "hj-whatsapp-media",
+    "mobile_device",
 }
 
 # Single-item lookup / metadata patterns that are poor candidates for chronological feeds
@@ -137,8 +138,14 @@ def is_single_item_or_metadata_tool(tool: ToolDescriptor) -> bool:
         return True
     required = tool.parameters.get("required", []) if isinstance(tool.parameters, dict) else []
     if isinstance(required, list):
-        req_lower = {str(r).lower() for r in required}
-        if req_lower & {"message_id", "event_id", "thread_id", "contact_id", "chat_id", "id", "item_id"}:
+        req_snake = {
+            re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(r)).lower()
+            for r in required
+        }
+        if req_snake & {
+            "message_id", "event_id", "thread_id", "contact_id", "chat_id",
+            "session_id", "id", "item_id",
+        }:
             return True
     return False
 
