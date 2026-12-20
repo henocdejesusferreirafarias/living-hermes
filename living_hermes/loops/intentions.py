@@ -64,6 +64,15 @@ class Review(BaseModel):
     message: str = Field(default="", max_length=320)
     check_at: AwareDatetime | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize(cls, data):
+        if not isinstance(data, dict):
+            return data
+        if data.get("message") is None or data.get("decision") != "ask":
+            data["message"] = ""
+        return data
+
 
 class Planner:
     def __init__(self, repo, config, complete):
@@ -271,6 +280,8 @@ class Planner:
             'novidades já comunicadas. Se houver contexto, retome um detalhe concreto da fala da pessoa. '
             'Evite saudação automática, cobranças, intimidade fingida e referências ao monitoramento. '
             'Para adiar use wait com check_at futuro. '
+            'Restrição obrigatória: message deve ser uma string curta de até 320 caracteres quando decision="ask", '
+            'e "" quando decision for "investigate", "wait" ou "cancel". '
             '{"decision":"ask ou investigate ou cancel ou wait","message":"","check_at":null}'
         ), {"monitor": monitor, "intent": intent.model_dump(mode="json"), "history": history, "recent": recent, "communication": profile,
             "memory": scheduler.memory_bridge.query_context(loop.topic)}, Review)

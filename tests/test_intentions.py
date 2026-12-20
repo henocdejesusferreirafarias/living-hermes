@@ -199,3 +199,16 @@ def test_planning_usage_uses_local_timezone_and_respects_backoff(tmp_db, repo, c
     s.planner.batch(next_local + timedelta(minutes=6))
     assert len(calls) == 2
     assert repo.get_runtime_setting("planning_usage") == {"day": "2026-12-20", "count": 2}
+
+
+def test_review_normalizes_null_and_ignores_long_message_when_not_asking():
+    from living_hermes.loops.intentions import Review
+
+    long_note = "x" * 600
+    assert Review.model_validate({"decision": "investigate", "message": long_note}).message == ""
+    assert Review.model_validate({"decision": "cancel", "message": long_note}).message == ""
+    assert Review.model_validate({"decision": "wait", "message": None}).message == ""
+    assert Review.model_validate({"decision": "ask", "message": None}).message == ""
+    assert Review.model_validate({"decision": "ask", "message": "Como ficou?"}).message == "Como ficou?"
+    with pytest.raises(Exception):
+        Review.model_validate({"decision": "ask", "message": long_note})
