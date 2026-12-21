@@ -218,6 +218,8 @@ def test_dream_prompt_describes_patterns_and_ignores_other_channel_queue(tmp_db,
         assert s.run_tick([], NIGHT)["reflection"] == "consolidated"
     assert '"hypothesis"' in calls[0][0]
     assert '"sources"' in calls[0][0]
+    assert "topic (string, 4 a 70 caracteres)" in calls[0][0]
+    assert "progress (string, 5 a 180 caracteres)" in calls[0][0]
 
     # Repeated skips for the same (day, slot, reason) log only once.
     caplog.clear()
@@ -226,3 +228,17 @@ def test_dream_prompt_describes_patterns_and_ignores_other_channel_queue(tmp_db,
         assert s.run_tick([], NIGHT + timedelta(minutes=2))["reflection"] == "limit"
     skip_logs = [r.getMessage() for r in caplog.records if "skipped=limit" in r.getMessage()]
     assert len(skip_logs) == 1
+
+
+def test_dream_progress_allows_headroom_above_prompt_limit():
+    from pydantic import ValidationError
+    from living_hermes.continuity import Progress
+
+    ok = Progress(topic="Projeto X", progress="a" * 210, sources=[0, 1])
+    assert len(ok.progress) == 210
+    try:
+        Progress(topic="Projeto X", progress="a" * 261, sources=[0, 1])
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Expected ValidationError for progress > 260 chars")

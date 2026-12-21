@@ -358,7 +358,10 @@ class Mind:
             'e cite a nova fala que mostra avanço ou decisão. Marque done só por conclusão ou abandono explícito. '
             'Nunca reabra done. Não deduza progresso de silêncio. Resuma a decisão concreta em progress. '
             'Formato {"patterns":[{"hypothesis":"...","sources":[0,3]}],"goals":[{"id":"","topic":"...","progress":"...","status":"active",'
-            '"sources":[0,3],"anchors":["trecho 0","trecho 3"]}]}. Cada item de patterns deve ser um objeto '
+            '"sources":[0,3],"anchors":["trecho 0","trecho 3"]}]}. Cada item de goals deve ter '
+            'topic (string, 4 a 70 caracteres), progress (string, 5 a 180 caracteres), status ("active" ou "done"), '
+            'sources (lista de 1 a 5 índices inteiros; 2 dias diferentes para criar novo) e anchors (mesma ordem de sources). '
+            'Cada item de patterns deve ser um objeto '
             'com hypothesis (string, 8 a 180 caracteres) e sources (lista de 2 a 5 índices inteiros de dias diferentes), nunca uma string solta. '
             'Sem base use {"patterns":[],"goals":[]}.'
         ) if dream else (

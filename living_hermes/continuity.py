@@ -15,7 +15,7 @@ from living_hermes.models import Signal
 class Progress(BaseModel):
     id: str = Field(default="", max_length=16)
     topic: str = Field(min_length=4, max_length=70)
-    progress: str = Field(min_length=5, max_length=180)
+    progress: str = Field(min_length=5, max_length=260)
     sources: list[int] = Field(min_length=1, max_length=5)
     status: Literal["active", "done"] = "active"
     anchors: list[str] | None = None
